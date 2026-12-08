@@ -14,14 +14,45 @@ DSH（DeepSeek Harness）多账号协同插件。最多 6 个账号组成一个�
 
 ## 安装
 
-把本目录放到下面任一位置，然后在 DSH 的插件设置里启用 `@local/dsh-share`：
+### 一键装（推荐）
+
+Windows，PowerShell 5.1 及以上，在任意目录打开 PowerShell：
+
+```powershell
+irm https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
+```
+
+国内网络连不上 `raw.githubusercontent.com` 时，走镜像：
+
+```powershell
+irm https://gh-proxy.com/https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
+```
+
+脚本会做四件事：找到 DSH 的 profile 目录 → 从 Releases 下最新包（直连失败自动切国内镜像）→ 解包并写入两个插件目录 → 修正 `node_modules` 那份的包名。跑完退出 DSH 再打开，侧栏出现「账号协作」就是装好了。
+
+可选参数：
+
+```powershell
+.\install.ps1 -Tag v0.22.4      # 装指定版本
+.\install.ps1 -Profile web      # 装到别的 profile
+.\install.ps1 -KeepBackup       # 覆盖前把旧目录改名备份
+```
+
+### 手动装
+
+1. 打开 [Releases](https://github.com/1973795553-art/dsh-share/releases/latest)，下载 `dsh-share.tar.gz`；
+2. 解压，得到一个平铺的目录（`index.js`、`client.js`、`package.json`、`icon.svg`、`cordis.patch.yml`、`locale/`、`assets/`…）；
+3. 把它复制到下面两个位置（`<profile>` 通常是 `desktop`）：
 
 ```
-<DSH_HOME>/plugins/dsh-share
-<DSH_HOME>/node_modules/@local/dsh-share
+%USERPROFILE%\.dsh\profiles\<profile>\plugins\dsh-share
+%USERPROFILE%\.dsh\profiles\<profile>\node_modules\@local\dsh-share
 ```
 
-两个位置同时存在时，更新会同时写入两处。
+4. 把 `node_modules\@local\dsh-share\package.json` 里的 `"name"` 改成 `"@local/dsh-share"`（这一份必须是带 scope 的名字，否则 DSH 会报 `icon must remain inside its package directory`）；
+5. 重启 DSH，在插件设置里启用 `@local/dsh-share`。
+
+两个位置同时存在时，自更新会同时写入两处。
 
 ## 更新机制
 
