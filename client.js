@@ -185,6 +185,7 @@ window.__ModuleLoader__.load({
       const [fail, setFail] = useState(null)
       const [code, setCode] = useState('')
       const [sharePath, setSharePath] = useState('')
+      const [shareTitle, setShareTitle] = useState('')
       const [updateInfo, setUpdateInfo] = useState(null)
       const [updateBusy, setUpdateBusy] = useState(false)
       const cmpVersion = (a, b) => {
@@ -753,7 +754,15 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dsh-share-row' },
-                  h('button', { className: 'dsh-share-btn', disabled: busy, onClick: () => post('/workspace/send', {}) }, '共享当前工作区给成员'),
+                  h('button', {
+                    className: 'dsh-share-btn',
+                    disabled: busy,
+                    onClick: () =>
+                      post('/workspace/send', {
+                        path: data?.hostWorkspace ?? null,
+                        title: shareTitle.trim() || undefined,
+                      }),
+                  }, '共享当前工作区给成员'),
                   h('button', { className: 'dsh-share-btn', disabled: busy, onClick: refresh }, '刷新'),
                 ),
               )
@@ -1072,7 +1081,10 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', checked: showShared, onChange: toggleShow }),
           ),
           (() => {
-            const unique = (shared ?? []).filter((ws, index, all) => all.findIndex((other) => other.path === ws.path) === index)
+            const unique = (shared ?? []).filter(
+              (ws, index, all) =>
+                all.findIndex((other) => (other.path ?? other.dir) === (ws.path ?? ws.dir)) === index,
+            )
             if (!unique.length) {
               return h(
                 'div',
@@ -1091,9 +1103,16 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'dsh-share-muted', style: { fontSize: '12px', wordBreak: 'break-all' } },
-                    (ws.from ? '来自 ' + (ws.from.name ?? ws.from) + ' · ' : '') +
-                      (ws.path ?? '') +
-                      (ws.delivered !== undefined ? ' · 已送达 ' + ws.delivered + '/' + ws.offered + ' 人' : ''),
+                    (ws.owned === false
+                      ? '来自 ' + (ws.origin?.name ?? ws.from?.name ?? ws.from ?? '对方')
+                      : '我发起的') +
+                      ' · ' +
+                      (ws.path ?? ws.dir ?? '') +
+                      (ws.owned === false
+                        ? ' · 只有发起人可以再次分享'
+                        : ws.delivered !== undefined
+                          ? ' · 已送达 ' + ws.delivered + '/' + ws.offered + ' 人'
+                          : ''),
                   ),
                 ),
               ),
@@ -1104,6 +1123,13 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dsh-share-subcard' },
                 h('div', { className: 'dsh-share-muted' }, '把本机工作区共享给成员（对方同意后其侧栏出现）'),
+                h('input', {
+                  className: 'dsh-share-input',
+                  style: { letterSpacing: 'normal', width: '100%', boxSizing: 'border-box', marginTop: '6px' },
+                  placeholder: '工作区名称（默认 ' + (data?.nextWorkspaceTitle ?? '共享工作区1') + '，可自定义）',
+                  value: shareTitle,
+                  onChange: (event) => setShareTitle(event.target.value),
+                }),
                 h('input', {
                   className: 'dsh-share-input',
                   style: { letterSpacing: 'normal', width: '100%', boxSizing: 'border-box', marginTop: '6px' },
@@ -1128,13 +1154,26 @@ window.__ModuleLoader__.load({
                           className: 'dsh-share-btn',
                           disabled: busy,
                           onClick: async () => {
-                            const result = await post('/workspace/broadcast', { path: (sharePath || data?.hostWorkspace || '').trim() })
+                            const result = await post('/workspace/broadcast', {
+                              path: (sharePath || data?.hostWorkspace || '').trim(),
+                              title: shareTitle.trim() || undefined,
+                            })
                             if (!result || result.ok === false) {
                               const failed = (result?.offers ?? []).filter((offer) => !offer.ok)
-                              setShareMsg('发送失败：' + (result?.error ?? (failed[0]?.error ? failed[0].error : '对方不可达')))
+                              setShareMsg(
+                                '发送失败：' +
+                                  (result?.error === 'not-workspace-owner'
+                                    ? result.message ?? '只有发起邀请的人才能再次分享这个工作区'
+                                    : result?.error ?? (failed[0]?.error ? failed[0].error : '对方不可达')),
+                              )
                             } else {
                               const done = (result.offers ?? []).filter((offer) => offer.ok).length
-                              setShareMsg('已发送给 ' + done + '/' + (result.offers ?? []).length + ' 人，等待对方在「待你确认」里同意')
+                              const sentTitle =
+                                String(result.title ?? shareTitle ?? '').trim() ||
+                                String(data?.nextWorkspaceTitle ?? '共享工作区')
+                              setShareMsg(
+                                '已发送「' + sentTitle + '」给 ' + done + '/' + (result.offers ?? []).length + ' 人，等待对方在「待你确认」里同意',
+                              )
                             }
                           },
                         },
