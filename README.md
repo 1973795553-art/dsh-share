@@ -19,16 +19,20 @@ DSH（DeepSeek Harness）多账号协同插件。最多 6 个账号组成一个�
 Windows，PowerShell 5.1 及以上，在任意目录打开 PowerShell：
 
 ```powershell
-irm https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
+irm https://github.com/1973795553-art/dsh-share/releases/latest/download/install.ps1 | iex
 ```
 
-国内网络连不上 `raw.githubusercontent.com` 时，走镜像：
+国内网络连不上 GitHub 时，走镜像（两种都行）：
 
 ```powershell
-irm https://gh-proxy.com/https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
+irm https://gh-proxy.com/https://github.com/1973795553-art/dsh-share/releases/latest/download/install.ps1 | iex
 ```
 
-脚本会做四件事：找到 DSH 的 profile 目录 → 从 Releases 下最新包（直连失败自动切国内镜像）→ 解包并写入两个插件目录 → 修正 `node_modules` 那份的包名。跑完退出 DSH 再打开，侧栏出现「账号协作」就是装好了。
+```powershell
+irm https://ghfast.top/https://github.com/1973795553-art/dsh-share/releases/latest/download/install.ps1 | iex
+```
+
+脚本会做四件事：找到 DSH 的 profile 目录 → 从 Releases 下最新包（直连失败自动切 `gh-proxy → ghfast → ghproxy → gitmirror`）→ 解包并写入两个插件目录 → 修正 `node_modules` 那份的包名。跑完退出 DSH 再打开，侧栏出现「账号协作」就是装好了。脚本提示是英文的（故意全 ASCII，避免中文脚本在 PowerShell 5.1 下报 `Unexpected token`）。
 
 可选参数：
 
