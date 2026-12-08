@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.23.7'
+export const VERSION = '0.23.9'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
