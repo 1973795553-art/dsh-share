@@ -210,6 +210,8 @@ window.__ModuleLoader__.load({
       const [nameDraft, setNameDraft] = useState('')
       const [avatarDraft, setAvatarDraft] = useState('')
       const [diag, setDiag] = useState(null)
+      const [convSessions, setConvSessions] = useState({})
+      const [conv, setConv] = useState(null)
       const [diagBusy, setDiagBusy] = useState(false)
       const [probe, setProbe] = useState(null)
       const [probeLoading, setProbeLoading] = useState(false)
@@ -1432,6 +1434,146 @@ window.__ModuleLoader__.load({
             { className: 'dsh-share-muted' },
             '按频率双向刷新新增与修改的文件；同名不同内容时保留 .conflict 副本，不覆盖你的改动。',
           ),
+        ),
+
+        h(
+          'div',
+          { className: 'dsh-share-card' },
+          h('h2', null, '共享对话'),
+          h(
+            'div',
+            { className: 'dsh-share-muted' },
+            '读取共享工作区里产生的对话，导出的交接单落在工作区根目录，对方会通过文件同步自动收到。',
+          ),
+          (data?.sharedWorkspaces ?? []).map((entry) => {
+            const wid = entry?.wid ?? entry?.id
+            const list = convSessions[wid]
+            return h(
+              'div',
+              { key: 'conv-' + wid, className: 'dsh-share-row', style: { flexWrap: 'wrap', gap: '6px' } },
+              h('span', { className: 'dsh-share-k', style: { minWidth: '110px' } }, entry?.title ?? wid),
+              h(
+                'button',
+                {
+                  className: 'dsh-share-btn',
+                  disabled: busy,
+                  onClick: async () => {
+                    const res = await fetch(API + '/sync/sessions?wid=' + encodeURIComponent(wid) + '&remote=1', {
+                      credentials: 'same-origin',
+                    })
+                    const json = res && res.ok ? await res.json() : null
+                    if (!json?.ok) {
+                      setFail(json?.error ?? '读取会话失败')
+                      return
+                    }
+                    setConvSessions((prev) => ({ ...prev, [wid]: json.sessions ?? [] }))
+                  },
+                },
+                list ? '重新扫描（' + list.length + '）' : '扫描对话',
+              ),
+              list && list.length === 0 ? h('span', { className: 'dsh-share-muted' }, '这个工作区还没有会话') : null,
+              list && list.length
+                ? h(
+                    'select',
+                    {
+                      className: 'dsh-share-btn',
+                      disabled: busy,
+                      value: conv?.wid === wid ? String(conv.sid) + '@' + String(conv.peer) : '',
+                      onChange: async (event) => {
+                        const key = event.target.value
+                        if (!key) {
+                          setConv(null)
+                          return
+                        }
+                        const at = key.lastIndexOf('@')
+                        const sid = at > 0 ? key.slice(0, at) : key
+                        const peer = at > 0 ? key.slice(at + 1) : ''
+                        const picked = (list ?? []).find((item) => item.id === sid && String(item.peerId ?? '') === peer)
+                        const res = await fetch(
+                          API +
+                            '/sync/session?wid=' +
+                            encodeURIComponent(wid) +
+                            '&sid=' +
+                            encodeURIComponent(sid) +
+                            (peer && peer !== data?.identity?.peerId ? '&peer=' + encodeURIComponent(peer) : ''),
+                          { credentials: 'same-origin' },
+                        )
+                        const json = res && res.ok ? await res.json() : null
+                        if (!json?.ok) {
+                          setFail(json?.error ?? '读取会话失败')
+                          return
+                        }
+                        setConv({
+                          wid,
+                          sid,
+                          peer: String(picked?.peerId ?? ''),
+                          peerName: picked?.local ? '本机' : (picked?.peerName ?? '对端'),
+                          title: json.session?.title ?? sid,
+                          messages: json.messages ?? [],
+                        })
+                      },
+                    },
+                    [h('option', { key: '', value: '' }, '选择对话…')].concat(
+                      list.map((item) =>
+                        h(
+                          'option',
+                          { key: item.id + '@' + item.peerId, value: item.id + '@' + item.peerId },
+                          (item.title ?? item.id.slice(0, 8)) +
+                            '（' + item.messages + ' 条 · ' + (item.local ? '本机' : (item.peerName ?? '对端')) + '）',
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+              conv?.wid === wid
+                ? h(
+                    'button',
+                    {
+                      className: 'dsh-share-btn',
+                      disabled: busy,
+                      onClick: async () => {
+                        const res = await fetch(API + '/sync/handoff', {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          credentials: 'same-origin',
+                          body: JSON.stringify({ wid, sid: conv.sid, peer: conv.peer }),
+                        })
+                        const json = res && res.ok ? await res.json() : null
+                        if (!json?.ok) {
+                          setFail(json?.error ?? '导出失败')
+                          return
+                        }
+                        setShareMsg('交接单已写入 ' + json.relative + '（' + json.messages + ' 条消息）')
+                      },
+                    },
+                    '导出交接单',
+                  )
+                : null,
+            )
+          }),
+          conv
+            ? h(
+                'div',
+                { style: { marginTop: '8px', maxHeight: '260px', overflow: 'auto' } },
+                h(
+                  'div',
+                  { className: 'dsh-share-muted' },
+                  '预览：' + (conv.title ?? conv.sid) + '（' + (conv.peerName ?? '') + '）共 ' + conv.messages.length + ' 条',
+                ),
+                conv.messages.slice(-12).map((msg, index) =>
+                  h(
+                    'div',
+                    { key: index, style: { margin: '6px 0' } },
+                    h(
+                      'div',
+                      { className: 'dsh-share-k' },
+                      (msg.role === 'user' ? '用户' : '智能体') + (msg.kind === 'synthetic' ? '（注入）' : ''),
+                    ),
+                    h('div', { style: { whiteSpace: 'pre-wrap' } }, String(msg.text ?? '').slice(0, 400)),
+                  ),
+                ),
+              )
+            : null,
         ),
 
         h(
