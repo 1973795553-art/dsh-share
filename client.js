@@ -1371,6 +1371,72 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dsh-share-card' },
+          h('h2', null, '共享工作区同步'),
+          (data?.sharedWorkspaces ?? []).length === 0
+            ? h('div', { className: 'dsh-share-muted' }, '还没有共享工作区：在下面「工作区」里分享或接收即可。')
+            : h(
+                'div',
+                null,
+                (data?.sharedWorkspaces ?? []).map((entry) => {
+                  const info = entry?.sync ?? {}
+                  const wid = entry?.wid ?? entry?.id
+                  const interval = Number(info?.interval ?? 30)
+                  return h(
+                    'div',
+                    { key: wid, className: 'dsh-share-row', style: { flexWrap: 'wrap', gap: '6px' } },
+                    h('span', { className: 'dsh-share-k', style: { minWidth: '110px' } }, entry?.title ?? wid),
+                    h(
+                      'span',
+                      { className: 'dsh-share-muted' },
+                      info?.enabled === false ? '已暂停' : '同步中（' + interval + ' 秒）',
+                    ),
+                    h(
+                      'select',
+                      {
+                        className: 'dsh-share-btn',
+                        value: String(interval),
+                        disabled: busy,
+                        onChange: (event) =>
+                          post('/sync/settings', { wid, interval: Number(event.target.value), enabled: true }),
+                      },
+                      [5, 15, 30, 60].map((sec) => h('option', { key: sec, value: String(sec) }, sec + ' 秒')),
+                    ),
+                    h(
+                      'button',
+                      { className: 'dsh-share-btn', disabled: busy, onClick: () => post('/sync/tick', { wid }) },
+                      '立即刷新',
+                    ),
+                    h(
+                      'button',
+                      {
+                        className: 'dsh-share-btn',
+                        disabled: busy,
+                        onClick: () => post('/sync/settings', { wid, enabled: info?.enabled === false }),
+                      },
+                      info?.enabled === false ? '启用' : '暂停',
+                    ),
+                    h(
+                      'span',
+                      { className: 'dsh-share-muted' },
+                      info?.lastSyncAt ? '上次 ' + String(info.lastSyncAt).slice(11, 19) : '尚未同步',
+                    ),
+                    info?.lastConflict
+                      ? h('span', { className: 'dsh-share-muted' }, '冲突副本 ' + info.lastConflict)
+                      : null,
+                    info?.lastError ? h('span', { className: 'dsh-share-err' }, String(info.lastError)) : null,
+                  )
+                }),
+              ),
+          h(
+            'div',
+            { className: 'dsh-share-muted' },
+            '按频率双向刷新新增与修改的文件；同名不同内容时保留 .conflict 副本，不覆盖你的改动。',
+          ),
+        ),
+
+        h(
+          'div',
+          { className: 'dsh-share-card' },
           h('h2', null, '计划包'),
           h(
             'div',
