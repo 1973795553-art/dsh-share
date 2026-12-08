@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.6'
+export const VERSION = '0.23.1'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -630,8 +630,9 @@ function statusPayload(state) {
       .filter(
         (entry, index, all) => all.findIndex((other) => (other.path ?? other.dir) === (entry.path ?? entry.dir)) === index,
       )
-      .map((entry) => ({ ...entry, owned: sharedEntryOwned(entry) })),
+      .map((entry) => ({ ...entry, owned: sharedEntryOwned(entry), sync: syncView(state, entry) })),
     nextWorkspaceTitle: nextSharedWorkspaceTitle(state),
+    syncDefaults: state.syncDefaults ?? { interval: 30 },
     hostWorkspace: defaultWorkspaceDir(state),
     update: { version: VERSION, restartRequired: state.restartRequired ?? null, source: state.settings?.updateSource ?? null },
     client: state.client,
@@ -2854,6 +2855,11 @@ function registerHttp(ctx, state, logger) {
           peerId: body?.peerId ?? null,
         }
         state.sharedWorkspaces.push(sharedEntry)
+        try {
+          startSync(state, sharedEntry, logger)
+        } catch {
+          /* 同步启动失败不影响共享本身 */
+        }
         if (state.group) state.group.workspace = { path: root, title }
         let createdId = null
         try {
@@ -2987,8 +2993,117 @@ function registerHttp(ctx, state, logger) {
           remoteDir: item.remoteDir ?? null,
         }
         const entry = await registerSharedWorkspace(ctx, state, dir, item.title, origin)
+        try {
+          startSync(state, entry, logger)
+        } catch {
+          /* 同步启动失败不影响接收 */
+        }
         state.inbox = (state.inbox ?? []).filter((left) => left.id !== item.id)
         return sendJson(res, { ok: true, workspace: entry, attempts })
+      }
+
+
+      if (route === '/sync/manifest' && method === 'POST') {
+        const body = (await readNodeJson(req)) ?? {}
+        const wid = String(body?.wid ?? '')
+        const entry = (state.sharedWorkspaces ?? []).find(
+          (item) => syncWidOf(item) === wid || String(item?.origin?.wid ?? '') === wid,
+        )
+        if (!entry) return sendJson(res, { ok: false, error: 'workspace-unknown', wid }, 404)
+        syncEnsure(state, entry)
+        const manifest = syncManifest(state, entry)
+        const remote = Array.isArray(body?.files) ? body.files : []
+        const need = syncDiff(manifest?.files ?? [], remote).map((item) => item.path)
+        return sendJson(res, {
+          ok: true,
+          version: VERSION,
+          wid,
+          files: (manifest?.files ?? []).map(({ path, size, mtimeMs, sha1 }) => ({ path, size, mtimeMs, sha1 })),
+          need,
+          interval: syncIntervalOf(state, entry),
+        })
+      }
+
+      if (route === '/sync/blob' && method === 'GET') {
+        const wid = String(url.searchParams.get('wid') ?? '')
+        const rel = String(url.searchParams.get('path') ?? '')
+        const entry = (state.sharedWorkspaces ?? []).find(
+          (item) => syncWidOf(item) === wid || String(item?.origin?.wid ?? '') === wid,
+        )
+        if (!entry) return sendJson(res, { ok: false, error: 'workspace-unknown' }, 404)
+        const target = syncInside(syncRootOf(entry), rel)
+        if (!target) return sendJson(res, { ok: false, error: 'path-escape' }, 403)
+        if (!existsSync(target)) return sendJson(res, { ok: false, error: 'not-found' }, 404)
+        let st
+        try {
+          st = statSync(target)
+        } catch {
+          return sendJson(res, { ok: false, error: 'unreadable' }, 500)
+        }
+        if (!st.isFile()) return sendJson(res, { ok: false, error: 'not-file' }, 400)
+        if (st.size > SYNC_FILE_HARD_MAX) return sendJson(res, { ok: false, error: 'too-large' }, 413)
+        const bytes = readFileSync(target)
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(bytes.length),
+          'x-file-mtime': String(Math.floor(st.mtimeMs)),
+          'cache-control': 'no-store',
+        })
+        res.end(bytes)
+        return
+      }
+
+      if (route === '/sync/settings' && method === 'POST') {
+        const body = (await readNodeJson(req)) ?? {}
+        const wid = String(body?.wid ?? '')
+        const entry = (state.sharedWorkspaces ?? []).find((item) => syncWidOf(item) === wid)
+        if (!entry) return sendJson(res, { ok: false, error: 'workspace-unknown' }, 404)
+        syncEnsure(state, entry)
+        const interval = Number(body?.interval)
+        if (Number.isFinite(interval) && interval > 0) {
+          entry.sync.interval = Math.min(3600, Math.max(5, Math.round(interval)))
+        }
+        if (typeof body?.enabled === 'boolean') entry.sync.enabled = body.enabled
+        if (entry.sync.enabled) startSync(state, entry, logger)
+        else stopSync(state, entry)
+        persistSync(state)
+        return sendJson(res, { ok: true, sync: syncView(state, entry) })
+      }
+
+      if (route === '/sync/tick' && method === 'POST') {
+        const body = (await readNodeJson(req)) ?? {}
+        const wid = String(body?.wid ?? '')
+        const targets = wid
+          ? (state.sharedWorkspaces ?? []).filter((item) => syncWidOf(item) === wid)
+          : state.sharedWorkspaces ?? []
+        const results = []
+        for (const item of targets) {
+          try {
+            results.push({ wid: syncWidOf(item), ...(await syncTickWorkspace(state, item, logger)) })
+          } catch (error) {
+            results.push({ wid: syncWidOf(item), ok: false, error: String(error?.message ?? error) })
+          }
+        }
+        return sendJson(res, { ok: true, results })
+      }
+
+      if (route === '/sync/state' && method === 'GET') {
+        const wid = String(url.searchParams.get('wid') ?? '')
+        const entries = wid
+          ? (state.sharedWorkspaces ?? []).filter((item) => syncWidOf(item) === wid)
+          : state.sharedWorkspaces ?? []
+        return sendJson(res, {
+          ok: true,
+          version: VERSION,
+          defaults: state.syncDefaults ?? { interval: 30 },
+          workspaces: entries.map((item) => ({
+            wid: syncWidOf(item),
+            title: item.title ?? null,
+            root: syncRootOf(item),
+            ownerPeerId: item.ownerPeerId ?? null,
+            sync: syncView(state, item),
+          })),
+        })
       }
 
       if (route === '/workspace/package' && method === 'GET') {
@@ -3463,6 +3578,14 @@ function startPeerServer(state, logger, handler) {
       } catch {
         /* 忽略 */
       }
+      try {
+        migrateSyncState(state)
+        const sharedCount = (state.sharedWorkspaces ?? []).length
+        for (const sharedEntry of state.sharedWorkspaces ?? []) startSync(state, sharedEntry, logger)
+        if (sharedCount) logger?.info?.('dsh-share: 共享工作区同步已启动 ' + sharedCount + ' 个')
+      } catch (error) {
+        logger?.warn?.('dsh-share: 同步启动失败 ' + String(error?.message ?? error))
+      }
     })
   }
   tryBind(PEER_PORT_DEFAULT, PEER_PORT_TRIES)
@@ -3471,6 +3594,356 @@ function startPeerServer(state, logger, handler) {
 /* ───────────────────────── M1：计划包导出 / 导入 ───────────────────────── */
 
 const SHARE_HOME = join(dshHome(), 'dsh-share')
+
+/* ───────────────────────── 0.23.0：共享工作区实时同步引擎 ───────────────────────── */
+
+const SYNC_FILE_HARD_MAX = 64 * 1024 * 1024
+const SYNC_SKIP_DIRS = new Set(['.git', 'node_modules', '.dsh-share', 'dist', 'build', '.next', '.cache', '.idea', '.vscode'])
+const SYNC_SKIP_RE = [/\.log$/i, /\.tar\.gz$/i, /^\.tmp-/i, /\.dsh-tmp$/i, /\.conflict$/i]
+
+function syncWidOf(entry) {
+  return String(entry?.wid ?? entry?.origin?.wid ?? entry?.id ?? '')
+}
+
+function syncRootOf(entry) {
+  return String(entry?.path ?? entry?.dir ?? '')
+}
+
+/* 5 秒是下限：再快会让事件读取与网络轮询过密 */
+function syncIntervalOf(state, entry) {
+  const raw = Number(entry?.sync?.interval ?? state?.syncDefaults?.interval ?? 30)
+  if (!Number.isFinite(raw)) return 30
+  return Math.min(3600, Math.max(5, Math.round(raw)))
+}
+
+function syncEnsure(state, entry) {
+  if (!entry) return null
+  if (!entry.id) entry.id = randomUUID()
+  if (!entry.wid) entry.wid = 'wid-' + createHash('sha256').update(syncRootOf(entry)).digest('hex').slice(0, 12)
+  if (!entry.ownerPeerId) {
+    entry.ownerPeerId = entry.sharedBy === 'self' ? state.identity.peerId : String(entry?.origin?.peerId ?? '')
+  }
+  if (!entry.sync || typeof entry.sync !== 'object') {
+    entry.sync = {
+      enabled: true,
+      interval: null,
+      cursor: {},
+      stats: { filesOut: 0, filesIn: 0, eventsOut: 0, eventsIn: 0 },
+      lastSyncAt: null,
+      lastError: null,
+    }
+  }
+  if (!entry.sync.cursor || typeof entry.sync.cursor !== 'object') entry.sync.cursor = {}
+  const pending = state.syncPendingConfig?.[syncWidOf(entry)]
+  if (pending) {
+    if (Number(pending.interval) > 0) entry.sync.interval = Number(pending.interval)
+    if (typeof pending.enabled === 'boolean') entry.sync.enabled = pending.enabled
+    delete state.syncPendingConfig[syncWidOf(entry)]
+  }
+  if (!entry.sync.stats || typeof entry.sync.stats !== 'object') {
+    entry.sync.stats = { filesOut: 0, filesIn: 0, eventsOut: 0, eventsIn: 0 }
+  }
+  return entry
+}
+
+function syncConfigFile() {
+  return join(SHARE_HOME, 'sync.json')
+}
+
+function persistSync(state) {
+  try {
+    mkdirSync(SHARE_HOME, { recursive: true })
+    const workspaces = {}
+    for (const entry of state.sharedWorkspaces ?? []) {
+      workspaces[syncWidOf(entry)] = {
+        enabled: entry.sync?.enabled !== false,
+        interval: entry.sync?.interval ?? null,
+        lastSyncAt: entry.sync?.lastSyncAt ?? null,
+      }
+    }
+    writeFileSync(
+      syncConfigFile(),
+      JSON.stringify({ defaults: state.syncDefaults ?? { interval: 30 }, workspaces }, null, 2),
+      'utf8',
+    )
+  } catch {
+    /* 配置写盘失败不影响运行 */
+  }
+}
+
+function loadSyncConfig(state) {
+  let raw = null
+  try {
+    raw = JSON.parse(readFileSync(syncConfigFile(), 'utf8'))
+  } catch {
+    return
+  }
+  state.syncDefaults = { interval: 30, ...(raw?.defaults ?? {}) }
+  state.syncPendingConfig = raw?.workspaces && typeof raw.workspaces === 'object' ? { ...raw.workspaces } : {}
+  for (const entry of state.sharedWorkspaces ?? []) {
+    const saved = state.syncPendingConfig[syncWidOf(entry)]
+    if (!saved) continue
+    if (Number(saved.interval) > 0) entry.sync.interval = Number(saved.interval)
+    if (typeof saved.enabled === 'boolean') entry.sync.enabled = saved.enabled
+    delete state.syncPendingConfig[syncWidOf(entry)]
+  }
+}
+
+function migrateSyncState(state) {
+  if (!state.syncLoaded) {
+    state.syncLoaded = true
+    loadSyncConfig(state)
+  }
+  if (!state.syncDefaults || typeof state.syncDefaults !== 'object') state.syncDefaults = { interval: 30 }
+  if (!state.syncTimers) state.syncTimers = new Map()
+  if (!state.syncRunning) state.syncRunning = new Set()
+  if (!state.syncCache) state.syncCache = new Map()
+  for (const entry of state.sharedWorkspaces ?? []) syncEnsure(state, entry)
+}
+
+function syncPeersOf(state, entry) {
+  const me = state.identity.peerId
+  const ids = new Set()
+  for (const member of state.group?.members ?? []) {
+    if (member?.peerId && member.peerId !== me) ids.add(String(member.peerId))
+  }
+  const origin = String(entry?.origin?.peerId ?? '')
+  if (origin && origin !== me) ids.add(origin)
+  const pinned = String(entry?.peerId ?? '')
+  if (pinned && pinned !== me) ids.add(pinned)
+  return [...ids]
+}
+
+/* 路径穿越防护：所有相对路径必须落在工作区根内 */
+function syncInside(root, rel) {
+  const rootAbs = resolve(root)
+  const target = resolve(rootAbs, rel)
+  return target === rootAbs || target.startsWith(rootAbs + sep) ? target : null
+}
+
+function syncWalk(root, rel, out) {
+  let list
+  try {
+    list = readdirSync(join(root, rel), { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const item of list) {
+    const name = String(item.name)
+    const relPath = rel ? rel + '/' + name : name
+    if (item.isDirectory()) {
+      if (!SYNC_SKIP_DIRS.has(name)) syncWalk(root, relPath, out)
+      continue
+    }
+    if (!item.isFile()) continue
+    if (SYNC_SKIP_RE.some((re) => re.test(name))) continue
+    let st
+    try {
+      st = statSync(join(root, relPath))
+    } catch {
+      continue
+    }
+    if (st.size > SYNC_FILE_HARD_MAX) continue
+    out.push({ path: relPath, size: st.size, mtimeMs: Math.floor(st.mtimeMs), sha1: null })
+  }
+}
+
+function syncSha1(file) {
+  try {
+    return createHash('sha1').update(readFileSync(file)).digest('hex').slice(0, 16)
+  } catch {
+    return null
+  }
+}
+
+/* manifest 带 3 秒缓存：5 秒档位下避免重复哈希整棵树 */
+function syncManifest(state, entry) {
+  const root = syncRootOf(entry)
+  if (!root || !existsSync(root)) return null
+  if (!state.syncCache) state.syncCache = new Map()
+  const cached = state.syncCache.get(root)
+  if (cached && Date.now() - cached.at < 3000) return cached
+  const files = []
+  syncWalk(root, '', files)
+  const previous = new Map((cached?.files ?? []).map((file) => [file.path, file]))
+  for (const file of files) {
+    const old = previous.get(file.path)
+    file.sha1 =
+      old && old.size === file.size && old.mtimeMs === file.mtimeMs ? old.sha1 : syncSha1(join(root, file.path))
+  }
+  const value = { at: Date.now(), root, files }
+  state.syncCache.set(root, value)
+  return value
+}
+
+/* 远端有、本地没有或内容不同的文件 */
+function syncDiff(localFiles, remoteFiles) {
+  const mine = new Map((localFiles ?? []).map((file) => [file.path, file]))
+  const pull = []
+  for (const remote of remoteFiles ?? []) {
+    if (!remote || typeof remote.path !== 'string' || !remote.path) continue
+    const local = mine.get(remote.path)
+    if (!local) {
+      pull.push({ path: remote.path, reason: 'missing', size: remote.size })
+      continue
+    }
+    if (local.sha1 && remote.sha1 && local.sha1 !== remote.sha1) {
+      const localNewer = Number(local.mtimeMs ?? 0) > Number(remote.mtimeMs ?? 0)
+      pull.push({ path: remote.path, reason: localNewer ? 'conflict' : 'changed', size: remote.size })
+    }
+  }
+  return pull
+}
+
+async function syncPullFile(state, entry, peerId, rel, logger) {
+  const root = syncRootOf(entry)
+  const target = syncInside(root, rel)
+  if (!target) return { ok: false, error: 'path-escape' }
+  const wid = syncWidOf(entry)
+  const bases = candidateBases(state, peerId, null)
+  for (const base of bases) {
+    try {
+      const url =
+        base.replace(/\/+$/, '') +
+        '/dsh-share/api/sync/blob?wid=' +
+        encodeURIComponent(wid) +
+        '&path=' +
+        encodeURIComponent(rel)
+      const response = await fetch(url, { headers: peerAuthHeaders(state), signal: AbortSignal.timeout(30000) })
+      if (!response.ok) continue
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (bytes.length > SYNC_FILE_HARD_MAX) return { ok: false, error: 'too-large' }
+      mkdirSync(dirname(target), { recursive: true })
+      const temp = target + '.dsh-tmp'
+      writeFileSync(temp, bytes)
+      if (existsSync(target)) {
+        let current = null
+        try {
+          current = readFileSync(target)
+        } catch {
+          current = null
+        }
+        if (current && !current.equals(bytes)) {
+          const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
+          const mark = '.' + String(peerId).slice(0, 6)
+          try {
+            copyFileSync(target, target + mark + '-' + stamp + '.conflict')
+            entry.sync.lastConflict = basename(target) + mark + '-' + stamp + '.conflict'
+          } catch {
+            /* 冲突副本尽力而为，绝不因此丢原文件 */
+          }
+        }
+      }
+      copyFileSync(temp, target)
+      try {
+        unlinkSync(temp)
+      } catch {
+        /* 忽略 */
+      }
+      const mtime = Number(response.headers.get('x-file-mtime') ?? 0)
+      if (mtime > 0) {
+        try {
+          utimesSync(target, new Date(mtime), new Date(mtime))
+        } catch {
+          /* 忽略 */
+        }
+      }
+      return { ok: true, bytes: bytes.length }
+    } catch (error) {
+      logger?.debug?.('dsh-share: 同步拉取失败 ' + rel + ' ' + String(error?.message ?? error))
+    }
+  }
+  return { ok: false, error: 'unreachable' }
+}
+
+async function syncTickWorkspace(state, entry, logger) {
+  syncEnsure(state, entry)
+  const peers = syncPeersOf(state, entry)
+  if (peers.length === 0) return { ok: false, error: 'no-peer' }
+  const manifest = syncManifest(state, entry)
+  if (!manifest) {
+    entry.sync.lastError = 'path-missing'
+    return { ok: false, error: 'path-missing' }
+  }
+  const wid = syncWidOf(entry)
+  const files = manifest.files.map(({ path, size, mtimeMs, sha1 }) => ({ path, size, mtimeMs, sha1 }))
+  const summary = { peers: [], pulled: [], conflicts: [], errors: [] }
+  for (const peerId of peers) {
+    const result = await deliver(state, {
+      peerId,
+      route: '/dsh-share/api/sync/manifest',
+      payload: { wid, title: entry.title ?? null, ownerPeerId: entry.ownerPeerId ?? null, files },
+      timeoutMs: 15000,
+      kind: 'sync',
+      id: 'sync-' + wid + '-' + peerId.slice(0, 8),
+      queue: false,
+      logger,
+    })
+    if (!result.ok || !result.body?.ok) {
+      summary.errors.push({ peerId, error: result.error ?? result.body?.error ?? 'unreachable' })
+      continue
+    }
+    summary.peers.push(peerId)
+    const pull = syncDiff(files, result.body.files ?? [])
+    for (const item of pull) {
+      const got = await syncPullFile(state, entry, peerId, item.path, logger)
+      if (got.ok) summary.pulled.push(item.path)
+      else summary.errors.push({ peerId, path: item.path, error: got.error })
+      if (item.reason === 'conflict') summary.conflicts.push(item.path)
+    }
+  }
+  entry.sync.lastSyncAt = new Date().toISOString()
+  entry.sync.lastError = summary.errors.length ? String(summary.errors[0]?.error ?? 'error') : null
+  entry.sync.stats.filesIn = Number(entry.sync.stats.filesIn ?? 0) + summary.pulled.length
+  entry.sync.stats.filesOut = Number(entry.sync.stats.filesOut ?? 0) + files.length
+  if (summary.pulled.length && state.syncCache) state.syncCache.delete(syncRootOf(entry))
+  return { ok: true, ...summary }
+}
+
+function stopSync(state, entry) {
+  const wid = syncWidOf(entry)
+  const current = state.syncTimers?.get(wid)
+  if (current?.timer) clearInterval(current.timer)
+  state.syncTimers?.delete(wid)
+  state.syncRunning?.delete(wid)
+}
+
+function startSync(state, entry, logger) {
+  if (!entry) return null
+  migrateSyncState(state)
+  syncEnsure(state, entry)
+  stopSync(state, entry)
+  if (entry.sync?.enabled === false) return null
+  const intervalMs = syncIntervalOf(state, entry) * 1000
+  const wid = syncWidOf(entry)
+  const timer = setInterval(() => {
+    if (entry.sync?.enabled === false) return
+    if (state.syncRunning.has(wid)) return
+    state.syncRunning.add(wid)
+    syncTickWorkspace(state, entry, logger)
+      .catch(() => {})
+      .finally(() => state.syncRunning.delete(wid))
+  }, intervalMs)
+  timer.unref?.()
+  state.syncTimers.set(wid, { timer, intervalMs, at: Date.now() })
+  return { wid, intervalMs }
+}
+
+function syncView(state, entry) {
+  const wid = syncWidOf(entry)
+  const current = state.syncTimers?.get(wid)
+  return {
+    enabled: entry?.sync?.enabled !== false,
+    interval: syncIntervalOf(state, entry),
+    peers: syncPeersOf(state, entry),
+    lastSyncAt: entry?.sync?.lastSyncAt ?? null,
+    lastError: entry?.sync?.lastError ?? null,
+    lastConflict: entry?.sync?.lastConflict ?? null,
+    stats: entry?.sync?.stats ?? null,
+    running: Boolean(state.syncRunning?.has(wid)),
+    nextAt: current ? new Date(current.at + current.intervalMs).toISOString() : null,
+  }
+}
 
 /* ───────────────────────── 鉴权（v0.19.0） ───────────────────────── */
 
