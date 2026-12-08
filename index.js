@@ -886,6 +886,13 @@ function recordPeer(state, peerId, baseUrl) {
   if (peerId === state.identity.peerId) return
   if (!state.peerEndpoints) state.peerEndpoints = new Map()
   const base = String(baseUrl).replace(/\/+$/, '')
+  /* 经 relay/代理转进来的请求 remoteAddress 恒为 127.0.0.1，端口却填的是对端自己的，
+     这条记录会指向本机自己 —— 留着就会「投递给自己」。直接丢弃，改用对端自报的 bases。 */
+  if (isSelfBase(state, base)) {
+    state.peerEndpoints.delete(peerId)
+    if (state.reach?.get(peerId) && isSelfBase(state, state.reach.get(peerId))) state.reach.delete(peerId)
+    return
+  }
   state.peerEndpoints.set(peerId, base)
   try {
     noteReach(state, peerId, base)
@@ -1130,6 +1137,14 @@ function noteReach(state, peerId, base) {
   if (!state.reach) state.reach = new Map()
   const value = String(base).replace(/\/+$/, '')
   if (!/^https?:\/\//i.test(value)) return
+  if (isSelfBase(state, value)) {
+    const old = state.reach.get(peerId)
+    if (old && isSelfBase(state, old)) {
+      state.reach.delete(peerId)
+      saveReach(state)
+    }
+    return
+  }
   if (state.reach.get(peerId) === value) return
   state.reach.set(peerId, value)
   saveReach(state)
@@ -1198,6 +1213,44 @@ function isSelfBase(state, base) {
   const locals = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1'])
   for (const ip of lanIpList()) locals.add(String(ip).toLowerCase())
   return locals.has(host)
+}
+
+/** 清理指向自己的端点记录（历史遗留：经 relay 写入的 127.0.0.1:<自己端口>） */
+function sanitizeEndpointRecords(state) {
+  let dirty = false
+  for (const [peerId, base] of [...(state.peerEndpoints ?? new Map()).entries()]) {
+    if (isSelfBase(state, base)) {
+      state.peerEndpoints.delete(peerId)
+      dirty = true
+    }
+  }
+  for (const [peerId, base] of [...(state.reach ?? new Map()).entries()]) {
+    if (isSelfBase(state, base)) {
+      state.reach.delete(peerId)
+      dirty = true
+    }
+  }
+  for (const member of state.group?.members ?? []) {
+    if (!member?.peerId || member.peerId === state.identity?.peerId) continue
+    if (member.endpoint && isSelfBase(state, member.endpoint)) {
+      member.endpoint = null
+      member.peerPort = null
+      dirty = true
+    }
+  }
+  if (!dirty) return false
+  try {
+    savePeers(state)
+  } catch {}
+  try {
+    saveReach(state)
+  } catch {}
+  if (state.group) {
+    try {
+      touchGroup(state)
+    } catch {}
+  }
+  return true
 }
 
 /** 有序候选：在线/最近成功优先，失败的降权 */
@@ -1313,8 +1366,22 @@ async function deliver(state, options) {
   const { peerId = null, base = null, route, payload = {}, timeoutMs = 4000, kind = 'post', id = null } = options
   if (!route) return { ok: false, error: 'no-route', attempts: [] }
   const headers = peerAuthHeaders(state)
-  const candidates = candidateBases(state, peerId, base)
+  let candidates = candidateBases(state, peerId, base)
+  /* 候选为空通常意味着对方的地址记录过期/被清理过：广播一次重新发现，再试一次 */
+  if (peerId && candidates.length === 0) {
+    try {
+      await announcePeers(state, options.logger)
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    candidates = candidateBases(state, peerId, base)
+  }
   const attempts = []
+  if (peerId && candidates.length === 0) {
+    attempts.push({ base: null, status: 0, error: 'peer-endpoint-unknown' })
+    if (options.queue === false) return { ok: false, queued: false, attempts, error: 'peer-endpoint-unknown' }
+    const queuedId = queueOutbox(state, { id, kind, peerId, base, route, payload })
+    return { ok: false, queued: true, outboxId: queuedId, attempts, error: 'peer-endpoint-unknown' }
+  }
   for (const candidate of candidates) {
     const url = candidate + route
     const result = await postWithRetry(url, payload, timeoutMs, headers)
@@ -2516,12 +2583,14 @@ function registerHttp(ctx, state, logger) {
         const fromPort = from.peerPort ?? from.port
         if (fromPort) {
           const fromBase = 'http://' + String(req.socket.remoteAddress ?? '127.0.0.1').replace(/^::ffff:/, '') + ':' + fromPort
-          recordPeer(state, from.peerId, fromBase)
-          noteReach(state, from.peerId, fromBase)
-          if (!state.peerEndpoints) state.peerEndpoints = new Map()
-          state.peerEndpoints.set(from.peerId, fromBase)
-          const member = (group.members ?? []).find((m) => m.peerId === from.peerId)
-          if (member) member.endpoint = fromBase
+          if (!isSelfBase(state, fromBase)) {
+            recordPeer(state, from.peerId, fromBase)
+            noteReach(state, from.peerId, fromBase)
+            if (!state.peerEndpoints) state.peerEndpoints = new Map()
+            state.peerEndpoints.set(from.peerId, fromBase)
+            const member = (group.members ?? []).find((m) => m.peerId === from.peerId)
+            if (member) member.endpoint = fromBase
+          }
         }
         sendJson(res, { ok: true, group })
         return
@@ -2537,14 +2606,22 @@ function registerHttp(ctx, state, logger) {
         const addr = String(req.socket.remoteAddress ?? '').replace(/^::ffff:/, '')
         if (from.peerId && port && addr) {
           const base = 'http://' + addr + ':' + port
-          recordPeer(state, from.peerId, base)
-          noteReach(state, from.peerId, base)
           const member = (state.group?.members ?? []).find((item) => item.peerId === from.peerId)
-          if (member) {
-            member.peerPort = port
-            member.endpoint = base
-            member.lastSeen = Date.now()
+          if (isSelfBase(state, base)) {
+            /* 经 relay/代理进来的 hello：源地址是本机，端口却是对端的 —— 记下来就会自己投给自己 */
+            if (member && member.endpoint && isSelfBase(state, member.endpoint)) {
+              member.endpoint = null
+              member.peerPort = null
+            }
+          } else {
+            recordPeer(state, from.peerId, base)
+            noteReach(state, from.peerId, base)
+            if (member) {
+              member.peerPort = port
+              member.endpoint = base
+            }
           }
+          if (member) member.lastSeen = Date.now()
         }
         if (Array.isArray(from.bases)) {
           for (const base of from.bases) noteReach(state, from.peerId, base)
@@ -3346,6 +3423,11 @@ function startPeerServer(state, logger, handler) {
       state.peerPort = port
       state.peerPortError = null
       logger?.info?.('dsh-share: 协作端口 ' + port + ' 已在 0.0.0.0 开启')
+      try {
+        if (sanitizeEndpointRecords(state)) logger?.info?.('dsh-share: 已清理指向本机的过期端点记录')
+      } catch {
+        /* 忽略 */
+      }
       try {
         publishPresence(state)
       } catch {
