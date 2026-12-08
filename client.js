@@ -497,7 +497,23 @@ window.__ModuleLoader__.load({
                   h('span', { style: { flex: 1 } }, (offer?.from?.name ?? '对方') + ' 想共享工作区「' + (offer.title ?? '未命名') + '」'),
                   h(
                     'button',
-                    { className: 'dsh-share-btn', disabled: busy, onClick: () => post('/workspace/accept', { id: offer.id }) },
+                    {
+                      className: 'dsh-share-btn',
+                      disabled: busy,
+                      onClick: async () => {
+                        const result = await post('/workspace/accept', { id: offer.id })
+                        if (result?.ok === false) {
+                          setShareMsg('接收失败：' + (result?.error ?? '对方不可达'))
+                          return
+                        }
+                        setShareMsg(
+                          result?.reused
+                            ? result?.message ?? '这个工作区已经在你的侧栏里了'
+                            : '已接收「' + (result?.title ?? offer.title ?? '共享工作区') + '」',
+                        )
+                        await refresh()
+                      },
+                    },
                     '同意并接收',
                   ),
                   h(
@@ -1054,7 +1070,19 @@ window.__ModuleLoader__.load({
                             {
                               className: 'dsh-share-btn',
                               disabled: busy,
-                              onClick: () => post('/workspace/accept', { id: offer.id }),
+                              onClick: async () => {
+                                const result = await post('/workspace/accept', { id: offer.id })
+                                if (result?.ok === false) {
+                                  setShareMsg('接收失败：' + (result?.error ?? '对方不可达'))
+                                  return
+                                }
+                                setShareMsg(
+                                  result?.reused
+                                    ? result?.message ?? '这个工作区已经在你的侧栏里了'
+                                    : '已接收「' + (result?.title ?? offer.title ?? '共享工作区') + '」，侧栏里应该出现了',
+                                )
+                                await refresh()
+                              },
                             },
                             '同意并接收',
                           ),
@@ -1079,6 +1107,27 @@ window.__ModuleLoader__.load({
             { className: 'dsh-share-switch' },
             h('span', null, '在侧栏显示共享工作区'),
             h('input', { type: 'checkbox', checked: showShared, onChange: toggleShow }),
+          ),
+          h(
+            'div',
+            { className: 'dsh-share-row', style: { marginTop: '6px' } },
+            h(
+              'button',
+              {
+                className: 'dsh-share-btn',
+                disabled: busy,
+                onClick: async () => {
+                  const result = await post('/workspace/prune', {})
+                  setShareMsg(
+                    result?.ok === false
+                      ? '整理失败：' + (result?.error ?? '未知错误')
+                      : '整理了 ' + (result?.removed ?? 0) + ' 条重复，侧栏里删掉 ' + (result?.deleted ?? 0) + ' 个',
+                  )
+                  await refresh()
+                },
+              },
+              '整理重复工作区',
+            ),
           ),
           (() => {
             const unique = (shared ?? []).filter(
