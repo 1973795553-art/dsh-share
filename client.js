@@ -205,6 +205,7 @@ window.__ModuleLoader__.load({
       const [wsInbox, setWsInbox] = useState([])
       const [myCode, setMyCode] = useState('')
       const [invite, setInvite] = useState('')
+      const [inviteFail, setInviteFail] = useState(false)
       const [tunnelBusy, setTunnelBusy] = useState(false)
       const [editing, setEditing] = useState(false)
       const [nameDraft, setNameDraft] = useState('')
@@ -890,16 +891,20 @@ window.__ModuleLoader__.load({
                                 body: JSON.stringify({}),
                               })
                               const body = await res.json().catch(() => null)
-                              if (body?.invite) {
+                              if (body?.ok && body?.invite) {
                                 setInvite(body.invite)
+                                setInviteFail(false)
                                 if (navigator.clipboard) navigator.clipboard.writeText(body.invite).catch(() => {})
-                              }
-                              if (!body?.invite) {
+                              } else {
                                 const why = body?.tunnelError ?? body?.error ?? ('HTTP ' + res.status)
                                 const tail = Array.isArray(body?.suggestions) && body.suggestions.length ? '。' + body.suggestions.join('；') : ''
+                                setInvite('')
+                                setInviteFail(true)
                                 setFail('公网隧道没起来：' + why + tail)
                               }
                             } catch (error) {
+                              setInvite('')
+                              setInviteFail(true)
                               setFail('生成失败：' + String(error?.message ?? error))
                             } finally {
                               setTunnelBusy(false)
@@ -970,6 +975,9 @@ window.__ModuleLoader__.load({
                           '加入',
                         ),
                       ),
+                      inviteFail
+                        ? h('div', { className: 'dsh-share-err' }, '服务器未连接，请重试')
+                        : null,
                       h(
                         'div',
                         { className: 'dsh-share-row' },
