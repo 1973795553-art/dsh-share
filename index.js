@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.1'
+export const VERSION = '0.22.2'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -894,12 +894,16 @@ function updateSourceConfig(state) {
   }
 }
 
-function githubDownloadUrls(source) {
+function githubDownloadUrls(source, tag) {
   const repo = String(source.repo ?? '').replace(/^https?:\/\/github\.com\//i, '')
-  const tail = repo + '/releases/latest/download/' + source.asset
+  // 固定 tag 能绕开镜像对 /releases/latest/ 的旧包缓存；拿不到 tag 时退回 latest。
+  const pin = String(tag ?? '').trim()
+  const path = pin
+    ? repo + '/releases/download/' + encodeURIComponent(pin) + '/' + source.asset
+    : repo + '/releases/latest/download/' + source.asset
   const urls = []
-  for (const prefix of source.mirrors) urls.push(String(prefix ?? '') + 'https://github.com/' + tail)
-  urls.push('https://github.com/' + tail)
+  for (const prefix of source.mirrors) urls.push(String(prefix ?? '') + 'https://github.com/' + path)
+  urls.push('https://github.com/' + path)
   return [...new Set(urls)]
 }
 
@@ -992,9 +996,15 @@ function installPluginPackage(state, buf, label) {
   return { ok: true, to: remoteVersion, targets: applied, restartRequired: true, source: label }
 }
 
-async function pullFromGithub(state, source) {
+async function pullFromGithub(state, source, opts = {}) {
   const attempts = []
-  for (const url of githubDownloadUrls(source)) {
+  let tag = String(opts?.tag ?? '').trim()
+  if (!tag) {
+    const info = await fetchGithubRelease(source, 8000)
+    if (info.ok && info.tag) tag = info.tag
+    else attempts.push({ stage: 'resolve-tag', error: info.error ?? 'no-tag', detail: info.attempts })
+  }
+  for (const url of githubDownloadUrls(source, tag)) {
     try {
       const res = await fetch(url, {
         headers: { 'user-agent': 'dsh-share/' + VERSION },
@@ -1011,7 +1021,7 @@ async function pullFromGithub(state, source) {
         continue
       }
       const result = installPluginPackage(state, buf, 'github')
-      return { ...result, via: url, attempts }
+      return { ...result, via: url, tag: tag || null, attempts }
     } catch (error) {
       attempts.push({ url, error: String(error?.cause?.code ?? error?.message ?? error) })
     }
@@ -2815,7 +2825,7 @@ function registerHttp(ctx, state, logger) {
         const source = updateSourceConfig(state)
         const wantGithub = body?.source === 'github' || body?.source === 'release' || (!base && source.kind === 'github')
         if (wantGithub) {
-          const result = await pullFromGithub(state, source)
+          const result = await pullFromGithub(state, source, { tag: body?.tag })
           const status = Number(result.status ?? (result.ok ? 200 : 502))
           return sendJson(res, result, status)
         }
