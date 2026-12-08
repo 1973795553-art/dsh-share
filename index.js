@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.23.1'
+export const VERSION = '0.23.2'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -3106,6 +3106,140 @@ function registerHttp(ctx, state, logger) {
         })
       }
 
+
+      if (route === '/sync/sessions' && method === 'GET') {
+        const wid = String(url.searchParams.get('wid') ?? '')
+        const wantRemote = url.searchParams.get('remote') === '1'
+        const root = syncFindSharedRoot(state, wid)
+        if (!root) return sendJson(res, { ok: false, error: 'workspace-unknown' }, 404)
+        if (!existsSync(root)) return sendJson(res, { ok: false, error: 'path-missing' }, 404)
+        const myName = peerView(state).name ?? state.identity.peerId.slice(0, 8)
+        const sessions = syncListWorkspaceSessions(state, root).map(({ path, ...rest }) => ({
+          ...rest,
+          peerId: state.identity.peerId,
+          peerName: myName,
+          local: true,
+        }))
+        const errors = []
+        if (wantRemote) {
+          for (const peerId of syncPeersOf(state, { wid })) {
+            const json = await syncFetchPeerJson(
+              state,
+              peerId,
+              '/sync/sessions?wid=' + encodeURIComponent(wid),
+              logger,
+            )
+            if (!json?.ok) {
+              errors.push({ peerId, error: json?.error ?? 'unreachable' })
+              continue
+            }
+            const label = json.name ?? peerId.slice(0, 8)
+            for (const item of json.sessions ?? []) {
+              sessions.push({ ...item, peerId, peerName: label, local: false })
+            }
+          }
+          sessions.sort((a, b) => Number(b.lastTime ?? 0) - Number(a.lastTime ?? 0))
+        }
+        return sendJson(res, {
+          ok: true,
+          wid,
+          root,
+          name: myName,
+          sessions,
+          errors,
+        })
+      }
+
+      if (route === '/sync/session' && method === 'GET') {
+        const wid = String(url.searchParams.get('wid') ?? '')
+        const sid = String(url.searchParams.get('sid') ?? '')
+        const peer = String(url.searchParams.get('peer') ?? '')
+        if (peer && peer !== state.identity.peerId) {
+          const json = await syncFetchPeerJson(
+            state,
+            peer,
+            '/sync/session?wid=' + encodeURIComponent(wid) + '&sid=' + encodeURIComponent(sid),
+            logger,
+          )
+          if (!json?.ok) return sendJson(res, { ok: false, error: json?.error ?? 'unreachable' }, 502)
+          return sendJson(res, { ...json, remote: true, peerId: peer })
+        }
+        const root = syncFindSharedRoot(state, wid)
+        if (!root) return sendJson(res, { ok: false, error: 'workspace-unknown' }, 404)
+        const sessions = syncListWorkspaceSessions(state, root)
+        const meta = sessions.find((item) => item.id === sid || item.id === 'session-' + sid)
+        if (!meta) return sendJson(res, { ok: false, error: 'session-unknown' }, 404)
+        const events = syncReadSessionFile(meta.path) ?? []
+        return sendJson(res, {
+          ok: true,
+          wid,
+          session: { ...meta, path: undefined },
+          messages: syncSessionMessages(events),
+        })
+      }
+
+      if (route === '/sync/handoff' && method === 'POST') {
+        const body = (await readNodeJson(req)) ?? {}
+        const wid = String(body?.wid ?? '')
+        const sid = String(body?.sid ?? '')
+        const root = syncFindSharedRoot(state, wid)
+        if (!root) return sendJson(res, { ok: false, error: 'workspace-unknown' }, 404)
+        if (!existsSync(root)) return sendJson(res, { ok: false, error: 'path-missing' }, 404)
+        const peer = String(body?.peer ?? '')
+        let meta
+        let messages
+        let peerLabel = null
+        if (peer && peer !== state.identity.peerId) {
+          const json = await syncFetchPeerJson(
+            state,
+            peer,
+            '/sync/session?wid=' + encodeURIComponent(wid) + '&sid=' + encodeURIComponent(sid),
+            logger,
+          )
+          if (!json?.ok) return sendJson(res, { ok: false, error: json?.error ?? 'unreachable' }, 502)
+          meta = json.session ?? { id: sid }
+          messages = json.messages ?? []
+          peerLabel = json.session?.peerName ?? peer.slice(0, 8)
+        } else {
+          const sessions = syncListWorkspaceSessions(state, root)
+          const local = sessions.find((item) => item.id === sid || item.id === 'session-' + sid)
+          if (!local) return sendJson(res, { ok: false, error: 'session-unknown' }, 404)
+          const events = syncReadSessionFile(local.path) ?? []
+          meta = local
+          messages = syncSessionMessages(events)
+        }
+        if (messages.length === 0) return sendJson(res, { ok: false, error: 'session-empty' }, 400)
+        const entry = (state.sharedWorkspaces ?? []).find((item) => syncWidOf(item) === wid)
+        const markdown = syncHandoffMarkdown({
+          title: entry?.title ?? null,
+          wid,
+          root,
+          session: meta,
+          messages,
+          peer: peerLabel ?? entry?.origin?.name ?? entry?.origin?.peerId ?? null,
+        })
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12)
+        const shortId = String(meta.id).replace(/^session-/, '').slice(0, 8)
+        const file = join(root, 'handoff-' + shortId + '-' + stamp + '.md')
+        try {
+          writeFileSync(file, markdown, 'utf8')
+        } catch (error) {
+          return sendJson(res, { ok: false, error: String(error?.message ?? error) }, 500)
+        }
+        try {
+          if (state.syncCache) state.syncCache.delete(root)
+        } catch {
+          /* 忽略 */
+        }
+        return sendJson(res, {
+          ok: true,
+          path: file,
+          relative: relative(root, file),
+          bytes: Buffer.byteLength(markdown, 'utf8'),
+          messages: messages.length,
+        })
+      }
+
       if (route === '/workspace/package' && method === 'GET') {
         const token = url.searchParams.get('token')
         const known = state.wsTokens?.get(token)
@@ -3594,6 +3728,255 @@ function startPeerServer(state, logger, handler) {
 /* ───────────────────────── M1：计划包导出 / 导入 ───────────────────────── */
 
 const SHARE_HOME = join(dshHome(), 'dsh-share')
+
+/* ───────────────────────── 0.23.2：共享对话（只读镜像） ───────────────────────── */
+
+const SESSION_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+
+function syncSessionsRoot() {
+  return join(dshHome(), 'sessions')
+}
+
+/* DSH 用 --<盘符>-<路径>-- 并把非 [A-Za-z0-9._-] 转成 ~XXXX（UTF-16 码元） */
+function syncEscapeCwdDir(cwd) {
+  /* 分隔符先合并成一个 '-'（C:\Users 会被 DSH 写成 C-Users，不是 C--Users） */
+  const body = String(cwd).replace(/[\\/:]+/g, '-')
+  let out = '--'
+  for (let i = 0; i < body.length; i++) {
+    const code = body.charCodeAt(i)
+    const ch = body[i]
+    const plain =
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      ch === '.' ||
+      ch === '_' ||
+      ch === '-' ||
+      ch === ' '
+    if (plain) out += ch
+    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+  }
+  return out + '--'
+}
+
+/* 会话文件是多帧 zstd：按魔数切帧逐帧解压（单帧解压只能拿到第一帧） */
+function syncReadSessionFile(file) {
+  let raw
+  try {
+    raw = readFileSync(file)
+  } catch {
+    return null
+  }
+  const offsets = []
+  for (let i = 0; i + 3 < raw.length; i++) {
+    if (
+      raw[i] === SESSION_MAGIC[0] &&
+      raw[i + 1] === SESSION_MAGIC[1] &&
+      raw[i + 2] === SESSION_MAGIC[2] &&
+      raw[i + 3] === SESSION_MAGIC[3]
+    ) {
+      offsets.push(i)
+    }
+  }
+  if (offsets.length === 0) return null
+  const chunks = []
+  for (let k = 0; k < offsets.length; k++) {
+    const end = k + 1 < offsets.length ? offsets[k + 1] : raw.length
+    try {
+      chunks.push(zstdDecompressSync(raw.subarray(offsets[k], end)))
+    } catch {
+      /* 单帧损坏（写到一半）跳过，不影响其余帧 */
+    }
+  }
+  const events = []
+  for (const line of Buffer.concat(chunks).toString('utf8').split('\n')) {
+    if (!line.trim()) continue
+    try {
+      events.push(JSON.parse(line))
+    } catch {
+      /* 尾部半行忽略 */
+    }
+  }
+  return events
+}
+
+function syncSessionTextOf(parts) {
+  return (parts ?? [])
+    .filter((part) => part?.type === 'text')
+    .map((part) => String(part.text ?? ''))
+    .join('\n')
+    .trim()
+}
+
+function syncSessionMessages(events) {
+  const out = []
+  for (const ev of events ?? []) {
+    if (ev?.type === 'user/message') {
+      const text = syncSessionTextOf(ev.data?.content)
+      if (!text) continue
+      out.push({
+        role: 'user',
+        kind: String(ev.data?.source?.kind ?? 'user'),
+        text,
+        seq: ev.seq ?? null,
+        time: ev.time ?? null,
+      })
+    } else if (ev?.type === 'assistant/message') {
+      const parts = ev.data?.message?.content ?? []
+      const text = syncSessionTextOf(parts)
+      const reasoning = (parts ?? [])
+        .filter((part) => part?.type === 'reasoning')
+        .map((part) => String(part.text ?? ''))
+        .join('\n')
+        .trim()
+      if (!text && !reasoning) continue
+      out.push({ role: 'assistant', text, reasoning: reasoning || null, seq: ev.seq ?? null, time: ev.time ?? null })
+    }
+  }
+  return out
+}
+
+function syncSessionMetaOf(file, events) {
+  const header = (events ?? []).find((ev) => ev?.type === 'session') ?? {}
+  let title = null
+  for (let i = (events ?? []).length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (ev?.type === 'session/title') {
+      title =
+        String(ev?.data?.title ?? ev?.data?.text ?? ev?.data?.value ?? '').trim() || null
+      if (title) break
+    }
+  }
+  const lastTime = (events ?? []).reduce((max, ev) => Math.max(max, Number(ev?.time ?? 0)), 0)
+  const dirName = basename(dirname(file))
+  return {
+    id: String(header.id ?? dirName.replace(/^session-/, '')),
+    cwd: header.cwd ?? null,
+    createdAt: header.createdAt ?? null,
+    seeded: Boolean(header.isSeeded),
+    title,
+    events: (events ?? []).length,
+    messages: syncSessionMessages(events).length,
+    lastTime: lastTime || Number(header.createdAt ?? 0) || null,
+    path: file,
+  }
+}
+
+/* 先按 escaping 猜目录，猜不到就扫全部会话目录比对 cwd */
+function syncSessionDirFor(root) {
+  const direct = join(syncSessionsRoot(), syncEscapeCwdDir(root))
+  if (existsSync(direct)) return [direct]
+  const found = []
+  let entries = []
+  try {
+    entries = readdirSync(syncSessionsRoot(), { withFileTypes: true })
+  } catch {
+    return found
+  }
+  const target = resolve(String(root)).toLowerCase()
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dir = join(syncSessionsRoot(), entry.name)
+    let subs = []
+    try {
+      subs = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const sub of subs) {
+      if (!sub.isDirectory() || !sub.name.startsWith('session-')) continue
+      const file = join(dir, sub.name, 'session.v4.jsonl.zstd')
+      if (!existsSync(file)) continue
+      const header = syncReadSessionFile(file)?.[0]
+      if (String(header?.cwd ?? '').toLowerCase() === target) {
+        found.push(dir)
+        break
+      }
+    }
+  }
+  return found
+}
+
+function syncListWorkspaceSessions(state, root) {
+  const dirs = syncSessionDirFor(root)
+  const list = []
+  for (const dir of dirs) {
+    let subs = []
+    try {
+      subs = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const sub of subs) {
+      if (!sub.isDirectory() || !sub.name.startsWith('session-')) continue
+      const file = join(dir, sub.name, 'session.v4.jsonl.zstd')
+      if (!existsSync(file)) continue
+      const events = syncReadSessionFile(file)
+      if (!events?.length) continue
+      list.push(syncSessionMetaOf(file, events))
+    }
+  }
+  list.sort((a, b) => Number(b.lastTime ?? 0) - Number(a.lastTime ?? 0))
+  return list.slice(0, 30)
+}
+
+async function syncFetchPeerJson(state, peerId, path, logger) {
+  const bases = candidateBases(state, peerId, null)
+  for (const base of bases) {
+    try {
+      const response = await fetch(base.replace(/\/+$/, '') + '/dsh-share/api' + path, {
+        headers: peerAuthHeaders(state),
+        signal: AbortSignal.timeout(12000),
+      })
+      if (!response.ok) continue
+      return await response.json()
+    } catch (error) {
+      logger?.debug?.('dsh-share: 对端会话请求失败 ' + peerId + ' ' + String(error?.message ?? error))
+    }
+  }
+  return null
+}
+
+function syncFindSharedRoot(state, wid) {
+  const entry = (state.sharedWorkspaces ?? []).find(
+    (item) => syncWidOf(item) === wid || String(item?.origin?.wid ?? '') === wid,
+  )
+  return entry ? syncRootOf(entry) : null
+}
+
+function syncHandoffMarkdown(options) {
+  const { title, wid, root, session, messages, peer } = options
+  const stamp = new Date().toISOString()
+  const lines = [
+    '# 共享对话交接单',
+    '',
+    '- 生成时间：' + stamp,
+    '- 共享工作区：' + (title ?? root) + '（' + wid + '）',
+    '- 会话：' + (session?.title ?? session?.id ?? '未命名'),
+    '- 会话来源机器：' + (peer ?? '本机'),
+    '- 消息条数：' + messages.length,
+    '',
+    '> 这是一份**只读快照**。接着做的智能体读完本文件后，直接在共享工作区里继续即可；',
+    '> 需要补看文件时用 read/grep 打开工作区里的对应路径。',
+    '',
+    '---',
+    '',
+  ]
+  for (const msg of messages) {
+    const who = msg.role === 'user' ? (msg.kind === 'synthetic' ? '用户（系统注入）' : '用户') : '智能体'
+    const when = msg.time ? new Date(Number(msg.time)).toISOString().replace('T', ' ').slice(0, 19) : ''
+    lines.push('## ' + who + (when ? ' · ' + when : ''))
+    lines.push('')
+    lines.push(msg.text || '（本条无文本内容）')
+    lines.push('')
+  }
+  lines.push('---')
+  lines.push('')
+  lines.push('## 交接说明')
+  lines.push('')
+  lines.push('请接着上面的对话继续完成任务。共享工作区里的文件状态已经是双方同步后的最新版本。')
+  return lines.join('\n')
+}
 
 /* ───────────────────────── 0.23.0：共享工作区实时同步引擎 ───────────────────────── */
 
