@@ -2666,12 +2666,12 @@ function registerHttp(ctx, state, logger) {
         const token = workspaceToken(state)
         packWorkspace(root, token)
         const wid = workspaceIdFor(state, root, title)
-        const payload = workspaceOfferPayload(state, { token, title, root, wid, targetPeerId: member.peerId })
         const members = (state.group?.members ?? []).filter(
           (member) => member?.peerId && member.peerId !== state.identity.peerId,
         )
         const offers = []
         for (const member of members) {
+          const payload = workspaceOfferPayload(state, { token, title, root, wid, targetPeerId: member.peerId })
           const result = await deliver(state, {
             peerId: member.peerId,
             route: '/dsh-share/api/workspace/offer',
