@@ -1,24 +1,23 @@
-﻿<#
-  dsh-share 一键安装 / 升级脚本（Windows，PowerShell 5.1 及以上）
+<#
+  dsh-share installer / upgrader for DeepSeek Harness (Windows, PowerShell 5.1+)
 
-  别人怎么用：
-
-    # 方式一：直接跑（GitHub 能连上时）
+  Install (paste into PowerShell):
     irm https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
 
-    # 方式二：国内网络走镜像
+  If raw.githubusercontent.com is slow or blocked:
     irm https://gh-proxy.com/https://raw.githubusercontent.com/1973795553-art/dsh-share/main/install.ps1 | iex
 
-  可选参数（下载脚本后再跑）：
-    .\install.ps1 -Tag v0.22.4          # 装指定版本
-    .\install.ps1 -Profile web          # 装到别的 profile
-    .\install.ps1 -KeepBackup           # 覆盖前把旧目录改名备份
+  Options (download the file first, then run it):
+    .\install.ps1 -Tag v0.22.5        install a specific release
+    .\install.ps1 -Profile web        target another profile
+    .\install.ps1 -KeepBackup         rename the old folder instead of deleting it
+    .\install.ps1 -DshHome D:\dsh     use a non-default DSH home
 
-  脚本会做四件事：
-    1. 找到 DSH 的 profile 目录（默认 %USERPROFILE%\.dsh\profiles\desktop）
-    2. 下载 GitHub Release 里的 dsh-share.tar.gz，直连失败自动切国内镜像
-    3. 解包并复制到 plugins\dsh-share 与 node_modules\@local\dsh-share 两处
-    4. 修正 node_modules 那份的包名（必须是 @local/dsh-share）
+  What it does:
+    1. Locates the DSH profile folder
+    2. Downloads dsh-share.tar.gz from the latest Release, trying mirrors if GitHub is unreachable
+    3. Extracts and copies it into plugins\dsh-share and node_modules\@local\dsh-share
+    4. Rewrites the package name of the node_modules copy to @local/dsh-share
 #>
 param(
   [string]$Repo    = '1973795553-art/dsh-share',
@@ -30,107 +29,105 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 function Say([string]$text) { Write-Host $text }
 
-Say '=== dsh-share 安装 ==='
+Say ''
+Say '  dsh-share installer'
+Say '  -------------------'
 
-# 1. 定位 DSH 目录与 profile
-if (-not $DshHome) {
-  if ($env:DSH_HOME)        { $DshHome = $env:DSH_HOME }
-  elseif ($env:USERPROFILE) { $DshHome = Join-Path $env:USERPROFILE '.dsh' }
-  else                      { throw '找不到 .dsh 目录，请用 -DshHome 指定' }
+# 1) profile folder
+$dsh = if ($DshHome) { $DshHome } else { Join-Path $env:USERPROFILE '.dsh' }
+$profRoot = Join-Path $dsh 'profiles'
+$profDir = Join-Path $profRoot $Profile
+if (-not (Test-Path -LiteralPath $profDir)) {
+  $other = Get-ChildItem -LiteralPath $profRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($other) {
+    $profDir = $other.FullName
+    Say "  profile '$Profile' not found, using '$($other.Name)'"
+  } else {
+    throw "No DSH profile found under $profRoot. Start DSH once, then run this again."
+  }
 }
+Say "  profile: $profDir"
 
-$profilesRoot = Join-Path $DshHome 'profiles'
-if (-not (Test-Path $profilesRoot)) { throw "不是有效的 DSH 目录：$DshHome（缺 profiles）" }
-
-$profileDir = Join-Path $profilesRoot $Profile
-if (-not (Test-Path $profileDir)) {
-  $cand = Get-ChildItem $profilesRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $cand) { throw "找不到 profile 目录：$profileDir" }
-  $profileDir = $cand.FullName
-  $Profile    = $cand.Name
+# 2) download
+if ($Tag) {
+  $base = "https://github.com/$Repo/releases/download/$Tag/dsh-share.tar.gz"
+} else {
+  $base = "https://github.com/$Repo/releases/latest/download/dsh-share.tar.gz"
 }
-Say "目标 profile：$profileDir"
-
-# 2. 下载发布包（直连 + 国内镜像回退）
-$asset = 'dsh-share.tar.gz'
-$relPath = if ($Tag) { "$Repo/releases/download/$Tag/$asset" } else { "$Repo/releases/latest/download/$asset" }
-$urls = @(
-  "https://gh-proxy.com/https://github.com/$relPath",
-  "https://ghfast.top/https://github.com/$relPath",
-  "https://ghproxy.net/https://github.com/$relPath",
-  "https://hub.gitmirror.com/https://github.com/$relPath",
-  "https://github.com/$relPath"
+$sources = @(
+  $base,
+  "https://gh-proxy.com/$base",
+  "https://ghfast.top/$base",
+  "https://ghproxy.net/$base",
+  "https://hub.gitmirror.com/$base"
 )
 
-$tmp = Join-Path $env:TEMP ('dsh-share-install-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$tmp = Join-Path $env:TEMP ("dsh-share-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-$tarPath = Join-Path $tmp $asset
+$pkg = Join-Path $tmp 'dsh-share.tar.gz'
 
-$got = $false
-foreach ($u in $urls) {
-  Say "下载：$u"
+$ok = $false
+foreach ($u in $sources) {
+  $host_ = ([uri]$u).Host
+  Say "  downloading from $host_ ..."
   try {
-    Invoke-WebRequest -Uri $u -OutFile $tarPath -UseBasicParsing -TimeoutSec 90
-    if ((Get-Item $tarPath).Length -gt 10000) { $got = $true; break }
-    Say '  文件太小，换下一个源'
+    Invoke-WebRequest -Uri $u -OutFile $pkg -UseBasicParsing -TimeoutSec 60
+    if ((Get-Item -LiteralPath $pkg).Length -gt 1000) { $ok = $true; break }
   } catch {
-    Say ('  失败：' + $_.Exception.Message)
+    Say "    failed: $($_.Exception.Message.Split([char]10)[0])"
   }
 }
-if (-not $got) { throw '所有下载地址都失败，检查网络后重试' }
+if (-not $ok) { throw "Could not download the package from GitHub or any mirror." }
 
-# 3. 解包与校验
-$src = Join-Path $tmp 'pkg'
-New-Item -ItemType Directory -Path $src -Force | Out-Null
-& tar -xzf $tarPath -C $src
-if ($LASTEXITCODE -ne 0) { throw '解包失败（需要 Windows 10 及以上自带的 tar.exe）' }
+# 3) extract and sanity check
+$ext = Join-Path $tmp 'pkg'
+New-Item -ItemType Directory -Path $ext -Force | Out-Null
+& tar -xzf $pkg -C $ext
+if ($LASTEXITCODE -ne 0) { throw "tar failed (exit $LASTEXITCODE)." }
 
-$pkgJson = Join-Path $src 'package.json'
-if (-not (Test-Path $pkgJson)) { throw '包内缺少 package.json' }
-$meta = [System.IO.File]::ReadAllText($pkgJson, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-if ($meta.name -ne 'dsh-share') { throw "包不是 dsh-share（name=$($meta.name)）" }
-Say "包版本：$($meta.version)"
+$pjPath = Join-Path $ext 'package.json'
+if (-not (Test-Path -LiteralPath $pjPath)) { throw "package.json missing in the archive." }
+$meta = [System.IO.File]::ReadAllText($pjPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+if ($meta.name -ne 'dsh-share') { throw "Unexpected package name: $($meta.name)" }
+Say "  package version: $($meta.version)"
 
-# 4. 复制到两个位置
-function Install-Copy {
-  param([string]$Dest, [string]$NameOverride)
-  $parent = Split-Path $Dest -Parent
-  if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-  if (Test-Path $Dest) {
-    try {
-      if ($KeepBackup) {
-        $bak = $Dest + '.bak-' + (Get-Date -Format 'yyyyMMddHHmmss')
-        Move-Item -LiteralPath $Dest -Destination $bak -Force
-        Say "  旧目录已备份：$bak"
-      } else {
-        Remove-Item -LiteralPath $Dest -Recurse -Force
-      }
-    } catch {
-      throw "删不掉旧目录（$Dest），先把 DSH 退出再试。原始错误：$($_.Exception.Message)"
+# 4) copy into both locations
+$pluginsDir = Join-Path (Join-Path $profDir 'plugins') 'dsh-share'
+$scopedDir  = Join-Path (Join-Path (Join-Path $profDir 'node_modules') '@local') 'dsh-share'
+
+foreach ($target in @($pluginsDir, $scopedDir)) {
+  if (Test-Path -LiteralPath $target) {
+    if ($KeepBackup) {
+      $bak = $target + '.bak-' + (Get-Date -Format 'yyyyMMddHHmmss')
+      Rename-Item -LiteralPath $target -NewName (Split-Path $bak -Leaf)
+      Say "  backed up: $bak"
+    } else {
+      Remove-Item -LiteralPath $target -Recurse -Force
     }
   }
-  Copy-Item -LiteralPath $src -Destination $Dest -Recurse -Force
-  if ($NameOverride) {
-    $p = Join-Path $Dest 'package.json'
-    $t = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)
-    $t = [regex]::Replace($t, '("name"\s*:\s*")[^"]*(")', ('${1}' + $NameOverride + '${2}'))
-    [System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
-  }
-  Say "  已写入：$Dest"
+  $parent = Split-Path $target -Parent
+  if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+  Copy-Item -LiteralPath $ext -Destination $target -Recurse -Force
+  Say "  installed: $target"
 }
 
-Install-Copy -Dest (Join-Path $profileDir 'plugins\dsh-share') -NameOverride $null
-Install-Copy -Dest (Join-Path $profileDir 'node_modules\@local\dsh-share') -NameOverride '@local/dsh-share'
+# 5) the node_modules copy must carry the scoped name
+$scopedPkg = Join-Path $scopedDir 'package.json'
+$text = [System.IO.File]::ReadAllText($scopedPkg, [System.Text.Encoding]::UTF8)
+$re   = [regex]::new('("name"\s*:\s*")[^"]*(")')
+$text = $re.Replace($text, '${1}@local/dsh-share${2}', 1)
+[System.IO.File]::WriteAllText($scopedPkg, $text, (New-Object System.Text.UTF8Encoding($false)))
+Say '  package name rewritten to @local/dsh-share'
 
-# 5. 收尾
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 
 Say ''
-Say '=== 安装完成 ==='
-Say '下一步：'
-Say '  1. 退出 DSH 并重新打开（插件在启动时加载）'
-Say '  2. 侧栏出现「账号协作」= 装好了'
-Say '  3. 面板里点「更新」可以检查新版本，走的是同一个 GitHub Release'
+Say '  Done.'
+Say '  1. Quit DSH and start it again (plugins load at startup)'
+Say '  2. A "Collaboration" panel appears in the sidebar when it worked'
+Say '  3. The Update button in that panel checks the same GitHub Release'
+Say ''
