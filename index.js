@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.5'
+export const VERSION = '0.22.6'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -561,9 +561,56 @@ function peerView(state) {
 }
 
 const SHARED_WORKSPACE_MARK = '\u25C8 ' // ◈ 纯文本前缀，避免改动 React 托管的侧栏 DOM
+const SHARED_WORKSPACE_BASE = '共享工作区'
 function sharedWorkspaceTitle(title) {
-  const base = String(title ?? '').trim() || '共享工作区'
+  const base = String(title ?? '').trim() || SHARED_WORKSPACE_BASE
   return base.startsWith(SHARED_WORKSPACE_MARK) ? base : SHARED_WORKSPACE_MARK + base
+}
+
+/* 自己发起的共享工作区（origin 为空、sharedBy 不是 peer）才允许再次分享 */
+function sharedEntryOwned(entry) {
+  if (!entry) return true
+  if (entry.origin) return false
+  if (entry.dir && !entry.path) return false
+  if (entry.sharedBy === 'peer' || entry.sharedBy === 'remote') return false
+  return true
+}
+
+function findSharedEntry(state, root) {
+  const target = String(root ?? '')
+  if (!target) return null
+  return (
+    (state.sharedWorkspaces ?? []).find(
+      (entry) => entry && (entry.path === target || entry.dir === target),
+    ) ?? null
+  )
+}
+
+/* 默认名：共享工作区1、共享工作区2 …… 跳过已被占用的序号 */
+function nextSharedWorkspaceTitle(state) {
+  const used = new Set()
+  let count = 0
+  for (const entry of state.sharedWorkspaces ?? []) {
+    if (!entry || !sharedEntryOwned(entry)) continue
+    count += 1
+    const title = String(entry.title ?? '').trim()
+    const m = new RegExp('^' + SHARED_WORKSPACE_BASE + '(\\d+)$').exec(title)
+    if (m) used.add(Number(m[1]))
+    else if (title) used.add('\u0000' + title)
+  }
+  let n = 1
+  while (used.has(n)) n += 1
+  return SHARED_WORKSPACE_BASE + n
+}
+
+/* 用户输入优先；其次沿用同一路径已有的名字；最后才自动递增 */
+function resolveSharedWorkspaceTitle(state, root, wanted) {
+  const custom = String(wanted ?? '').trim()
+  if (custom) return custom
+  const existing = findSharedEntry(state, root)
+  const kept = String(existing?.title ?? '').trim()
+  if (kept && sharedEntryOwned(existing)) return kept
+  return nextSharedWorkspaceTitle(state)
 }
 
 function statusPayload(state) {
@@ -579,9 +626,12 @@ function statusPayload(state) {
     lease: leaseView(state),
     limits: { maxMembers: MAX_MEMBERS, leaseTtlMs: LEASE_TTL_MS, heartbeatMs: HEARTBEAT_MS },
     received: state.received.slice(-20),
-    sharedWorkspaces: (state.sharedWorkspaces ?? []).filter(
-      (entry, index, all) => all.findIndex((other) => other.path === entry.path) === index,
-    ),
+    sharedWorkspaces: (state.sharedWorkspaces ?? [])
+      .filter(
+        (entry, index, all) => all.findIndex((other) => (other.path ?? other.dir) === (entry.path ?? entry.dir)) === index,
+      )
+      .map((entry) => ({ ...entry, owned: sharedEntryOwned(entry) })),
+    nextWorkspaceTitle: nextSharedWorkspaceTitle(state),
     hostWorkspace: defaultWorkspaceDir(state),
     update: { version: VERSION, restartRequired: state.restartRequired ?? null, source: state.settings?.updateSource ?? null },
     client: state.client,
@@ -2494,7 +2544,19 @@ function registerHttp(ctx, state, logger) {
         const body = (await readNodeJson(req)) ?? {}
         const root = resolve(String(body?.path ?? defaultWorkspaceDir(state)))
         if (!existsSync(root)) return sendJson(res, { ok: false, error: 'path-not-found', path: root }, 400)
-        const title = body?.title ?? root.split(/[\\/]/).filter(Boolean).pop() ?? 'shared'
+        const known = findSharedEntry(state, root)
+        if (known && !sharedEntryOwned(known)) {
+          return sendJson(
+            res,
+            {
+              ok: false,
+              error: 'not-workspace-owner',
+              message: '「' + (known.title ?? root) + '」是对方邀请你加入的共享工作区，只有发起邀请的人才能再次分享',
+            },
+            403,
+          )
+        }
+        const title = resolveSharedWorkspaceTitle(state, root, body?.title)
         const token = workspaceToken(state)
         packWorkspace(root, token)
         const wid = workspaceIdFor(state, root, title)
@@ -2618,7 +2680,19 @@ function registerHttp(ctx, state, logger) {
         const body = (await readNodeJson(req)) ?? {}
         const root = resolve(String(body?.path ?? ''))
         if (!existsSync(root)) return sendJson(res, { ok: false, error: 'path-not-found', path: root }, 400)
-        const title = body?.title ?? root.split(/[\\/]/).filter(Boolean).pop() ?? 'shared'
+        const known = findSharedEntry(state, root)
+        if (known && !sharedEntryOwned(known)) {
+          return sendJson(
+            res,
+            {
+              ok: false,
+              error: 'not-workspace-owner',
+              message: '「' + (known.title ?? root) + '」是对方邀请你加入的共享工作区，只有发起邀请的人才能再次分享',
+            },
+            403,
+          )
+        }
+        const title = resolveSharedWorkspaceTitle(state, root, body?.title)
         const token = workspaceToken(state)
         packWorkspace(root, token)
         const wid = workspaceIdFor(state, root, title)
@@ -3744,7 +3818,7 @@ function importWorkspace(state, tarPath, title) {
 }
 
 async function registerSharedWorkspace(ctx, state, dir, title, origin) {
-  const entry = { id: randomUUID(), dir, title, origin, at: Date.now(), workspaceId: null }
+  const entry = { id: randomUUID(), dir, title, origin, sharedBy: 'peer', at: Date.now(), workspaceId: null }
   try {
     const registry = ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry
     if (registry && typeof registry.create === 'function') {
