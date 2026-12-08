@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.3'
+export const VERSION = '0.22.4'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -978,7 +978,15 @@ function installPluginPackage(state, buf, label) {
   for (const target of targets) {
     try {
       runTar(['-xzf', tmpTar, '-C', target])
-      applied.push(target)
+      // 归档里的 package.json 名字永远是 dsh-share；node_modules 里的 scope 化副本必须保住 @local/ 前缀，
+      // 否则 DSH 的 assertPackageOwned 找不到同名 package.json，整个插件在重启后加载失败。
+      const wantName = basename(dirname(target)) === '@local' ? '@local/' + basename(target) : basename(target)
+      try {
+        const pkgPath = join(target, 'package.json')
+        const pkgText = readFileSync(pkgPath, 'utf8')
+        const fixedText = pkgText.replace(/("name"\s*:\s*)"[^"]*"/, '$1' + JSON.stringify(wantName))
+        if (fixedText !== pkgText) writeFileSync(pkgPath, fixedText)
+      } catch {}
     } catch (error) {
       return {
         ok: false,
