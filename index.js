@@ -1173,6 +1173,33 @@ function linkOf(state, peerId) {
   return entry
 }
 
+/* 判断某个 base 是不是本机自己 —— 投递时必须排除，否则会把自己当成对方 */
+function isSelfBase(state, base) {
+  const value = String(base ?? '').replace(/\/+$/, '').trim().toLowerCase()
+  if (!value) return false
+  for (const own of ownBases(state)) {
+    if (String(own).replace(/\/+$/, '').trim().toLowerCase() === value) return true
+  }
+  let host = ''
+  let port = 0
+  try {
+    const url = new URL(value)
+    host = url.hostname.toLowerCase()
+    port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+  } catch {
+    return false
+  }
+  const selfPorts = new Set(
+    [state.peerPort, state.httpPort]
+      .map((item) => Number(item))
+      .filter((item) => Number.isFinite(item) && item > 0),
+  )
+  if (!selfPorts.has(port)) return false
+  const locals = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1'])
+  for (const ip of lanIpList()) locals.add(String(ip).toLowerCase())
+  return locals.has(host)
+}
+
 /** 有序候选：在线/最近成功优先，失败的降权 */
 function candidateBases(state, peerId, extra = null) {
   const seen = new Set()
@@ -1183,6 +1210,7 @@ function candidateBases(state, peerId, extra = null) {
     if (!/^https?:\/\//i.test(value)) return
     const key = value.toLowerCase()
     if (seen.has(key)) return
+    if (isSelfBase(state, value)) return
     seen.add(key)
     list.push(value)
   }
@@ -1453,7 +1481,7 @@ function workspaceIdFor(state, root, title) {
 }
 
 function workspaceOfferPayload(state, options) {
-  const { token, title, root, wid } = options
+  const { token, title, root, wid, targetPeerId = null } = options
   const packageUrls = ownBases(state)
   return {
     token,
@@ -1466,6 +1494,7 @@ function workspaceOfferPayload(state, options) {
     ownerPeerId: state.identity.peerId,
     ownerName: state.identity.name,
     ownerAvatar: state.identity.avatar ?? null,
+    targetPeerId: targetPeerId ?? null,
     ts: Date.now(),
   }
 }
@@ -2560,7 +2589,7 @@ function registerHttp(ctx, state, logger) {
         const token = workspaceToken(state)
         packWorkspace(root, token)
         const wid = workspaceIdFor(state, root, title)
-        const payload = workspaceOfferPayload(state, { token, title, root, wid })
+        const payload = workspaceOfferPayload(state, { token, title, root, wid, targetPeerId: member.peerId })
         const members = (state.group?.members ?? []).filter(
           (member) => member?.peerId && member.peerId !== state.identity.peerId,
         )
@@ -2625,6 +2654,36 @@ function registerHttp(ctx, state, logger) {
         const before = (state.inbox ?? []).length
         state.inbox = (state.inbox ?? []).filter((entry) => !(entry.id === body?.id && entry.kind === 'workspace'))
         return sendJson(res, { ok: state.inbox.length !== before })
+      }
+
+      /* 整理重复的共享工作区：同一来源（origin.wid）只保留一条，多余的在侧栏里也删掉 */
+      if (route === '/workspace/prune' && method === 'POST') {
+        const seen = new Map()
+        const keep = []
+        const drop = []
+        for (const entry of state.sharedWorkspaces ?? []) {
+          const key = entry?.origin?.wid
+            ? 'wid:' + String(entry.origin.wid)
+            : 'path:' + String(entry?.path ?? entry?.dir ?? entry?.id ?? '')
+          if (seen.has(key)) {
+            drop.push(entry)
+            continue
+          }
+          seen.set(key, entry)
+          keep.push(entry)
+        }
+        state.sharedWorkspaces = keep
+        let deleted = 0
+        const registry = ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry
+        for (const entry of drop) {
+          if (entry?.workspaceId && typeof registry?.delete === 'function') {
+            try {
+              await registry.delete(entry.workspaceId)
+              deleted += 1
+            } catch {}
+          }
+        }
+        return sendJson(res, { ok: true, removed: drop.length, deleted, workspaces: keep })
       }
 
       /* ---- 共享工作区 ---- */
@@ -2696,7 +2755,7 @@ function registerHttp(ctx, state, logger) {
         const token = workspaceToken(state)
         packWorkspace(root, token)
         const wid = workspaceIdFor(state, root, title)
-        const payload = workspaceOfferPayload(state, { token, title, root, wid })
+        const payload = workspaceOfferPayload(state, { token, title, root, wid, targetPeerId: body?.peerId ?? null })
         const result = await deliver(state, {
           peerId: body?.peerId ?? null,
           base: body?.url ? String(body.url).replace(/\/+$/, '') : null,
@@ -2723,20 +2782,39 @@ function registerHttp(ctx, state, logger) {
 
       if (route === '/workspace/offer' && method === 'POST') {
         const body = (await readNodeJson(req)) ?? {}
-        const id = 'ws-' + randomUUID().slice(0, 8)
+        const ownerPeerId = String(body?.ownerPeerId ?? '').trim()
+        const target = String(body?.targetPeerId ?? '').trim()
+        if (target && target !== state.identity.peerId) {
+          return sendJson(res, { ok: false, error: 'not-for-me', target }, 403)
+        }
+        if (ownerPeerId && ownerPeerId === state.identity.peerId) {
+          return sendJson(res, { ok: false, error: 'self-offer' }, 409)
+        }
+        const id = 'ws-' + (String(body?.wid ?? '').slice(-8) || randomUUID().slice(0, 8))
+        const wid = body?.wid ? String(body.wid) : null
+        if (wid) {
+          state.inbox = (state.inbox ?? []).filter(
+            (entry) =>
+              !(
+                entry.kind === 'workspace' &&
+                String(entry.wid ?? '') === wid &&
+                String(entry.from?.peerId ?? '') === ownerPeerId
+              ),
+          )
+        }
         const packageUrls = Array.isArray(body?.packageUrls) ? body.packageUrls.filter(Boolean).map(String) : []
         if (body?.originUrl) packageUrls.push(String(body.originUrl))
         pushInbox(state, {
           id,
           kind: 'workspace',
           from: {
-            peerId: body?.ownerPeerId ?? null,
+            peerId: ownerPeerId || null,
             name: body?.ownerName ?? '对方',
             avatar: body?.ownerAvatar ?? null,
           },
           title: body?.title ?? '共享工作区',
           token: body?.token ?? null,
-          wid: body?.wid ?? null,
+          wid,
           remoteDir: body?.remoteDir ?? body?.path ?? null,
           packageUrls: [...new Set(packageUrls)],
           originUrl: body?.originUrl ?? packageUrls[0] ?? null,
@@ -2751,6 +2829,26 @@ function registerHttp(ctx, state, logger) {
         if (!item) return sendJson(res, { ok: false, error: 'offer-not-found' }, 404)
         const urls = [...new Set([...(item.packageUrls ?? []), item.originUrl].filter(Boolean).map(String))]
         if (!item.token || urls.length === 0) return sendJson(res, { ok: false, error: 'offer-incomplete' }, 400)
+        const prior = (state.sharedWorkspaces ?? []).find(
+          (entry) =>
+            entry?.origin &&
+            item.wid &&
+            String(entry.origin.wid ?? '') === String(item.wid) &&
+            String(entry.origin.peerId ?? '') === String(item.from?.peerId ?? ''),
+        )
+        if (prior && prior.dir && existsSync(prior.dir)) {
+          state.inbox = (state.inbox ?? []).filter(
+            (left) => !(left.kind === 'workspace' && left.wid && String(left.wid) === String(item.wid)),
+          )
+          return sendJson(res, {
+            ok: true,
+            reused: true,
+            workspace: prior,
+            dir: prior.dir,
+            title: prior.title,
+            message: '「' + (prior.title ?? '共享工作区') + '」已经在你的侧栏里了，没有重复创建',
+          })
+        }
         const attempts = []
         let buf = null
         for (const base of urls) {
