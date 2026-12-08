@@ -20,15 +20,16 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.0'
+export const VERSION = '0.22.1'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
+/* 顺序按实测速度排：gh-proxy 最快，直连次之，其余兜底 */
 export const GITHUB_DOWNLOAD_MIRRORS = [
-  '',
-  'https://ghfast.top/',
   'https://gh-proxy.com/',
+  '',
   'https://ghproxy.net/',
+  'https://ghfast.top/',
   'https://hub.gitmirror.com/',
 ]
 export const GITHUB_API_MIRRORS = [
@@ -902,7 +903,7 @@ function githubDownloadUrls(source) {
   return [...new Set(urls)]
 }
 
-async function fetchGithubRelease(source, timeoutMs = 6000) {
+async function fetchGithubRelease(source, timeoutMs = 8000) {
   const attempts = []
   const repo = String(source.repo ?? '').replace(/^https?:\/\/github\.com\//i, '')
   for (const api of source.apiMirrors) {
@@ -998,7 +999,7 @@ async function pullFromGithub(state, source) {
       const res = await fetch(url, {
         headers: { 'user-agent': 'dsh-share/' + VERSION },
         redirect: 'follow',
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.timeout(18000),
       })
       if (!res.ok) {
         attempts.push({ url, status: res.status })
@@ -2826,7 +2827,6 @@ function registerHttp(ctx, state, logger) {
         try {
           stage = 'download'
           const download = await fetch(base + '/dsh-share/api/plugin/export', {
-            headers: peerAuthHeaders(state),
             headers: peerAuthHeaders(state),
             signal: AbortSignal.timeout(30000),
           })
