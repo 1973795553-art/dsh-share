@@ -2842,6 +2842,33 @@ function registerHttp(ctx, state, logger) {
           kind: 'workspace',
           id: 'ws-' + wid + '-' + String(body?.peerId ?? 'any').slice(0, 8),
         })
+        state.sharedWorkspaces = (state.sharedWorkspaces ?? []).filter((entry) => entry.path !== root)
+        const sharedEntry = {
+          id: randomUUID(),
+          path: root,
+          title,
+          sharedBy: 'self',
+          at: Date.now(),
+          offered: 1,
+          delivered: result.ok ? 1 : 0,
+          peerId: body?.peerId ?? null,
+        }
+        state.sharedWorkspaces.push(sharedEntry)
+        if (state.group) state.group.workspace = { path: root, title }
+        let createdId = null
+        try {
+          const registry = ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry
+          const list = registry?.list ? registry.list() : []
+          const existing = Array.isArray(list) ? list.find((item) => item?.path === root) : null
+          if (!existing && registry && typeof registry.create === 'function') {
+            const ws = await registry.create(root, sharedWorkspaceTitle(title))
+            createdId = ws?.id ?? null
+          } else if (existing) {
+            createdId = existing.id ?? null
+          }
+        } catch (error) {
+          logger?.debug?.('dsh-share: 本地工作区登记失败 ' + String(error?.message ?? error))
+        }
         return sendJson(
           res,
           {
@@ -2852,6 +2879,9 @@ function registerHttp(ctx, state, logger) {
             error: result.ok ? null : (result.error ?? null),
             title,
             wid,
+            workspaceId: createdId,
+            shared: sharedEntry,
+            workspaces: state.sharedWorkspaces,
           },
           result.ok ? 200 : 202,
         )
