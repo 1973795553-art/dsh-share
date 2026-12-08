@@ -1203,27 +1203,28 @@ window.__ModuleLoader__.load({
                           className: 'dsh-share-btn',
                           disabled: busy,
                           onClick: async () => {
-                            const result = await post('/workspace/broadcast', {
+                            const result = await post('/workspace/send', {
                               path: (sharePath || data?.hostWorkspace || '').trim(),
                               title: shareTitle.trim() || undefined,
+                              peerId: member.peerId,
                             })
                             if (!result || result.ok === false) {
-                              const failed = (result?.offers ?? []).filter((offer) => !offer.ok)
                               setShareMsg(
                                 '发送失败：' +
                                   (result?.error === 'not-workspace-owner'
                                     ? result.message ?? '只有发起邀请的人才能再次分享这个工作区'
-                                    : result?.error ?? (failed[0]?.error ? failed[0].error : '对方不可达')),
+                                    : result?.error ?? '对方不可达'),
                               )
                             } else {
-                              const done = (result.offers ?? []).filter((offer) => offer.ok).length
-                              const sentTitle =
-                                String(result.title ?? shareTitle ?? '').trim() ||
-                                String(data?.nextWorkspaceTitle ?? '共享工作区')
+                              const who =
+                                String(member.name ?? '').trim() || String(member.peerId ?? '').slice(0, 6)
                               setShareMsg(
-                                '已发送「' + sentTitle + '」给 ' + done + '/' + (result.offers ?? []).length + ' 人，等待对方在「待你确认」里同意',
+                                result.queued
+                                  ? '「' + (result.title ?? '共享工作区') + '」已排入发件箱，等 ' + who + ' 上线后自动送达'
+                                  : '已发送「' + (result.title ?? '共享工作区') + '」给 ' + who + '，等待对方在「待你确认」里同意',
                               )
                             }
+                            await refresh()
                           },
                         },
                         '共享我的工作区',
