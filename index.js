@@ -20,7 +20,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.4'
+export const VERSION = '0.22.5'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
@@ -881,7 +881,10 @@ function updateSourceConfig(state) {
     apiMirrors: GITHUB_API_MIRRORS,
   }
   if (!raw || typeof raw !== 'object') return base
-  const repo = String(raw.repo ?? raw.url ?? base.repo).trim() || base.repo
+  let repo = String(raw.repo ?? raw.url ?? base.repo).trim() || base.repo
+  repo = repo.replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '')
+  // 旧版写进 settings 的占位仓库（example/...）不是真实源，回落到内置仓库。
+  if (!repo || /^(example|owner|your-name|yourname)\//i.test(repo)) repo = base.repo
   return {
     ...base,
     kind: String(raw.kind ?? base.kind),
