@@ -343,9 +343,9 @@ window.__ModuleLoader__.load({
                     if (info.release?.ok && cmpVersion(info.release.version, info.version) > 0) {
                       bits.push('GitHub ' + info.release.repo + ' 有 v' + info.release.version)
                     }
-                    if (bits.length) setUpdateMsg('发现新版本：' + bits.join('；'))
-                    else if (info.release?.ok) setUpdateMsg('已是最新 v' + info.version + '（GitHub ' + info.release.repo + ' 无更新）')
-                    else setUpdateMsg('已是最新 v' + info.version + '（GitHub 源不可达）')
+                    if (bits.length) setUpdateMsg('检测到新版，是否为你更新最新版，喵~（' + bits.join('；') + '）')
+                    else if (info.release?.ok) setUpdateMsg('当前版本为最新版 v' + info.version + '，喵~')
+                    else setUpdateMsg('连不上 GitHub，比对不了版本，喵~')
                   }
                 } catch (error) {
                   setUpdateMsg('检查失败：' + String(error?.message ?? error))
@@ -380,7 +380,7 @@ window.__ModuleLoader__.load({
                           })
                           const body = await res.json().catch(() => null)
                           if (body?.ok) {
-                            setUpdateMsg('已更新到 v' + body.to + '，请重启 DSH 生效')
+                            setUpdateMsg('已更新到 v' + body.to + '，喵~ 重启 DSH 后生效')
                             await refresh()
                           } else {
                             const friendly = {
@@ -401,7 +401,7 @@ window.__ModuleLoader__.load({
                         }
                       },
                     },
-                    '从同组拉取 v' + updateInfo.newest.version,
+                    '确认更新到 v' + updateInfo.newest.version + '，喵~',
                   )
                 : null,
               ghNewer
@@ -422,7 +422,7 @@ window.__ModuleLoader__.load({
                           })
                           const body = await res.json().catch(() => null)
                           if (body?.ok) {
-                            setUpdateMsg('已从 ' + ghLabel + ' 更新到 v' + body.to + '，请重启 DSH 生效')
+                            setUpdateMsg('已从 ' + ghLabel + ' 更新到 v' + body.to + '，喵~ 重启 DSH 后生效')
                             await refresh()
                           } else {
                             const friendly = {
@@ -445,7 +445,7 @@ window.__ModuleLoader__.load({
                         }
                       },
                     },
-                    '从 GitHub 更新 v' + ghRelease.version,
+                    '确认更新到 v' + ghRelease.version + '，喵~',
                   )
                 : null,
               updateInfo?.source?.repo
