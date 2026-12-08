@@ -20,23 +20,21 @@ import { zstdDecompressSync } from 'node:zlib'
 export const name = 'dsh-share'
 export const inject = ['tools', 'webServer']
 
-export const VERSION = '0.22.2'
+export const VERSION = '0.22.3'
 /* 发布仓库：更新按钮默认从这里（及其国内镜像）拉 Release 包 */
 export const GITHUB_REPO = '1973795553-art/dsh-share'
 export const GITHUB_RELEASE_ASSET = 'dsh-share.tar.gz'
-/* 顺序按实测速度排：gh-proxy 最快，直连次之，其余兜底 */
+/* 顺序按实测速度排，只留实测可用的：ghfast.top / hub.gitmirror.com 已连不上，一并删掉，
+   免得每次更新先白等十几秒连接超时。gh-proxy 优先，ghproxy.net 兜底，直连最后。 */
 export const GITHUB_DOWNLOAD_MIRRORS = [
   'https://gh-proxy.com/',
-  '',
   'https://ghproxy.net/',
-  'https://ghfast.top/',
-  'https://hub.gitmirror.com/',
+  '',
 ]
+/* api.kkgithub.com 证书过期（CERT_HAS_EXPIRED），ghfast.top 的 API 镜像 8s 超时，同样去掉 */
 export const GITHUB_API_MIRRORS = [
   'https://api.github.com/',
-  'https://api.kkgithub.com/',
   'https://gh-proxy.com/https://api.github.com/',
-  'https://ghfast.top/https://api.github.com/',
 ]
 export const MAX_MEMBERS = 6
 export const MAX_AVATAR_CHARS = 700_000
@@ -1009,7 +1007,7 @@ async function pullFromGithub(state, source, opts = {}) {
       const res = await fetch(url, {
         headers: { 'user-agent': 'dsh-share/' + VERSION },
         redirect: 'follow',
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(12000),
       })
       if (!res.ok) {
         attempts.push({ url, status: res.status })
