@@ -1,6 +1,6 @@
 {
   "name": "dsh-share",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "type": "module",
   "description": "DSH 多账号协同插件：在最多 6 个 DSH 账号之间交接上下文、文件、计划与共享工作区，支持群成员发现、任务派发、共享工作区同步与一键从 GitHub 更新。",
   "exports": {
